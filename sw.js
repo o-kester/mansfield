@@ -1,6 +1,6 @@
 // Offline support. Always tries the network first, so a live connection always shows live data.
 // Only when that fails does it fall back to the last saved copy, marked with the time it was saved.
-const APP = 'mansfield-app-1', DATA = 'mansfield-data-1', SHELL = ['./', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const APP = 'mansfield-app-2', DATA = 'mansfield-data-2', SHELL = ['./', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 const LIBS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdnjs.cloudflare.com'];
 const FEEDS = ['api.open-meteo.com', 'ensemble-api.open-meteo.com', 'seasonal-api.open-meteo.com', 'api.weather.gov', 'data.rcc-acis.org', 'raw.githubusercontent.com', 'mesonet.agron.iastate.edu'];
 self.addEventListener('install', e => e.waitUntil(caches.open(APP).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
