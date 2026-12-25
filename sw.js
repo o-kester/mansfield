@@ -1,6 +1,6 @@
 // Offline support. Always tries the network first, so a live connection always shows live data.
 // Only when that fails does it fall back to the last saved copy, marked with the time it was saved.
-const APP = 'mansfield-app-2', DATA = 'mansfield-data-2', SHELL = ['./', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const APP = 'mansfield-app-3', DATA = 'mansfield-data-3', SHELL = ['./', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 const LIBS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdnjs.cloudflare.com'];
 const FEEDS = ['api.open-meteo.com', 'ensemble-api.open-meteo.com', 'seasonal-api.open-meteo.com', 'api.weather.gov', 'data.rcc-acis.org', 'raw.githubusercontent.com', 'mesonet.agron.iastate.edu'];
 self.addEventListener('install', e => e.waitUntil(caches.open(APP).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
@@ -21,5 +21,6 @@ self.addEventListener('fetch', e => {
   const r = e.request, u = new URL(r.url); if (r.method !== 'GET') return;
   if (r.mode === 'navigate') return e.respondWith(page(r));
   if (u.origin === location.origin || LIBS.includes(u.hostname)) return e.respondWith(lib(r));
+  if (u.hostname === 'mesonet.agron.iastate.edu' && u.pathname.startsWith('/cgi-bin/request/')) return; // qa5: moving-window station requests: past.js keeps its own copy, so don't fill the cache with them
   if (FEEDS.includes(u.hostname) && !/tile\.py|\.png$/.test(u.pathname)) e.respondWith(feed(r, u)); // map pictures always come from the network
 });

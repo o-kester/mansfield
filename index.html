@@ -236,6 +236,26 @@ html{scroll-padding-top:120px}@media(min-width:1000px){.u-side{display:grid;gap:
 <section class="view" id="report" hidden><div id="t2rep"></div></section>
 </main>
 <script>
+// ===== v5 changes (agent B: make the past agree with what was measured) =====
+// 1. makeEngine(fc, sf, obs, nws, past, now): new 5th argument `past` = Past.data (see /home/claude/v5/BRIEF.md). A number in
+//    that place is still read as `now`, so old calls makeEngine(fc, sf, obs, nws, now) work unchanged. past = null -> output
+//    identical to v4 except for the new fields below.
+// 2. at(i, z) for hours that have ended (i <= i0) when `past` is given:
+//    - water p = measured qpe for that hour x the same height factor wet(z). No qpe for the hour -> model value, kept, src 'model'.
+//    - temperature t = measured, interpolated by height between base (Past.data.heights.base, default 475 m), mid (681 m) and summit
+//      (1,202 m) readings from Past.data, falling back to S.obs top/mid. Outside that range: nearest reading + the model's
+//      difference between the two heights. No reading at all -> station-corrected model (as before). tSrc says which.
+//    - type: measured type when known, unless the temperature at that height clearly says otherwise (wet-bulb 37F+ -> not snow,
+//      31F or less -> not rain; 'ice' only where it is 32.5F or colder). Unknown -> from the measured temperature (same 33-35F
+//      wet-bulb rule as the forecast). NWS snow-ratio adjustment (a forecast) is not applied to measured hours.
+// 3. New fields on every at(): src ('measured' | 'model' for ended hours, 'forecast' after now), tSrc ('measured' | 'model'),
+//    pModel (the models' blended water for the hour before any measurement, same height factor).
+// 4. E.nowcast = { factor, reason, until, model6, measured6, hours, miss }. factor is always 1 and until null: nudging the next
+//    hours toward the last 6 h of measurements was back-tested (Nov 1 - Dec 22 2026, 242 issue times, archived runs of 6 models
+//    vs IEM Stage IV) and did not improve held-out forecasts, so the models' future is NOT changed. The fields still say how
+//    far the models were off over the last 6 h so the page can explain it. E.past = the Past.data used (or null).
+// Everything else (periods, daily, temp, freezing, snowLevel, score, ensembles) is unchanged; they pick up the measured past
+// through at(). snow.js needs no change: its hours() reads E.at for every hour.
 // ===== Forecast engine: no page code in here, so it can be tested on its own =====
 const LAT = 44.5437, LON = -72.8143, STN_Z = 1202, FT = 3.28084;
 const LV = [1000, 925, 850, 700];
@@ -296,7 +316,9 @@ function parseGrid(j) {
   return out;
 }
 
-function makeEngine(fc, sf, obs, nws, now = Date.now() / 1000) {
+function makeEngine(fc, sf, obs, nws, past = null, now = Date.now() / 1000) {
+  if (typeof past === 'number') { now = past; past = null; } // old call shape makeEngine(fc, sf, obs, nws, now)
+  const PH = past?.hours || null;
   const H = fc.hourly, time = H.time, n = time.length, g = (v, m, i) => H[`${v}_${m}`]?.[i] ?? null;
   // asking for inches of rain also makes the service send pressure-level heights in feet, so convert back to metres
   const hu = Object.entries(fc.hourly_units || {}).find(([k]) => k.startsWith('geopotential'))?.[1], hk = hu === 'ft' ? .3048 : 1;
@@ -342,21 +364,84 @@ function makeEngine(fc, sf, obs, nws, now = Date.now() / 1000) {
   const fluff = i => { const r = nws?.ratio[hourOf(i) - 1]; return r ? clamp(r / lerp(SLR, temp(i, 1036)), .6, 1.6) : 1; };
   // valley gauges caught 71 to 86% of the water the models give this grid cell, so ease it down toward the base (an estimate: there is no gauge at the base)
   const wet = z => lerp([[475, .88], [1112, 1]], z);
+  // measured temperature at height z for an hour that has ended: readings by height, linear between them, model shape outside
+  const ZB = past?.heights?.base ?? 475;
+  function obsT(i, z) {
+    const h = hourOf(i), ph = PH?.[h], pts = [], ok = v => typeof v === 'number' && v > -60 && v < 100;
+    const b = ph?.base?.t, m = ph?.mid?.t ?? obs?.mid?.[h], tp = ph?.top?.t ?? obs?.top?.[h];
+    if (ok(b)) pts.push([ZB, b]); if (ok(m)) pts.push([681, m]); if (ok(tp)) pts.push([STN_Z, tp]); if (!pts.length) return null;
+    pts.sort((a, c) => a[0] - c[0]); const lo = pts[0], hi = pts.at(-1);
+    if (z >= lo[0] && z <= hi[0]) return pts.length > 1 ? lerp(pts, z) : lo[1];
+    const [zr, tr] = z < lo[0] ? lo : hi, a = temp(i, z), c = temp(i, zr); return a == null || c == null ? tr : tr + a - c;
+  }
   const memo = {};
-  function at(i, z) {
+  let at = function (i, z) {
     const key = i + '_' + z; if (memo[key]) return memo[key];
-    const t = temp(i, z), rh = avg('relative_humidity_2m', i), p = precip(i) * wet(z);
+    const done = i <= i0, ph = done && PH ? PH[hourOf(i)] : null, pModel = precip(i) * wet(z);
+    const tm = temp(i, z), to = done && PH ? obsT(i, z) : null, t = to ?? tm, rhO = ph?.mid?.rh, rh = rhO != null ? rhO : avg('relative_humidity_2m', i);
+    const meas = ph?.qpe != null && ph.qpe >= 0, vg = meas && (ph.type === 'snow' || ph.type === 'mix') ? ['MVL', 'BTV'].map(s => ph.valley?.all?.[s]?.p).filter(v => typeof v === 'number' && v >= 0) : [];
+    // qa5 fix 1c: radar reads high when the melting layer sits at summit height; in snow/mix hours cap the water at 1.3x the wettest valley gauge (when one reported)
+    const pMeas = meas ? (vg.length && Math.max(...vg) >= .01 ? Math.min(ph.qpe, 1.3 * Math.max(...vg)) : ph.qpe) : null; // cap only when a valley gauge got 0.01 in+: upslope snow often falls with dry valleys
+    const p = meas ? pMeas * wet(z) : pModel, src = !done ? 'forecast' : meas ? 'measured' : 'model';
     // wind: calibrated free-air wind up high, 10 m wind at the base
     const hi = [], hg = []; for (const { id } of MODELS) { const w = interp(id, i, z, 'wind_speed'); if (w != null) { hi.push(w * cal[id].wf); hg.push(w * cal[id].gf); } }
     const k = clamp((z - 475) / (STN_Z - 475), 0, 1), w10 = avg('wind_speed_10m', i) ?? 0, g10 = avg('wind_gusts_10m', i) ?? w10;
     const wind = hi.length ? k * mean(hi) + (1 - k) * Math.min(w10, mean(hi)) : w10;
     const gust = Math.max(wind, hg.length ? k * mean(hg) + (1 - k) * Math.min(g10, mean(hg) * 1.1) : g10);
     let x = 0, y = 0; for (const { id } of MODELS) { const d = g('wind_direction_850hPa', id, i); if (d != null) { x += Math.sin(d * Math.PI / 180); y += Math.cos(d * Math.PI / 180); } }
-    const fz = frozen(wetBulb(t, rh)), snow = snowOf(p, t, rh) * fluff(i), warm = fz > 0 ? Math.max(-99, ...[300, 600, 1000, 1500].map(d => temp(i, z + d) ?? -99)) : -99;
-    const ice = t <= 32.5 && warm > 34; // warm layer overhead and freezing at this height: sleet or freezing rain
+    let fz = frozen(wetBulb(t, rh)), warm = fz > 0 ? Math.max(-99, ...[300, 600, 1000, 1500].map(d => temp(i, z + d) ?? -99)) : -99;
+    let ice = t <= 32.5 && warm > 34; // warm layer overhead and freezing at this height: sleet or freezing rain
+    const mt = ph?.type; if (done && mt) { // what was seen falling, unless the temperature at this height clearly disagrees
+      const w = wetBulb(t, rh); const wFA = mean(MODELS.map(({ id }) => Math.max(-99, ...[300, 600, 1000, 1500].map(d => interp(id, i, z + d, 'temperature') ?? -99))).filter(v => v > -99)); ice = t <= 32.5 && (mt === 'ice' || ((mt === 'snow' || mt === 'mix') && (wFA > 32 || warm > 34))); // qa5 fix 1b: snow only when the models' free air above the summit is at or below 32F // coordinator v5: valley codes can't see a warm layer above the summit; the models' upper air can (Dec 25 2026: 850 hPa 40-50F while the summit was 27-29F = freezing rain/sleet, not snow)
+      if (!ice) fz = mt === 'snow' ? (w >= 37 ? fz : 1) : mt === 'rain' || mt === 'ice' ? (w <= 31 ? fz : 0) : mt === 'mix' ? (w <= 31 ? .5 : w >= 37 ? 0 : .5) : fz;
+    }
+    // coordinator v5: a measured 'mix' below freezing is half snow, half sleet/freezing rain (not all powder)
+    const mixIce = done && mt === 'mix' && t <= 32.5 && !ice;
+    const snow = p * fz * (src === 'measured' ? Math.min(10, lerp(SLR, t)) : lerp(SLR, t) * fluff(i)); // qa5 fix 1d: at most 10:1 for measured hours (rimed, wind-packed)
+    const iceW = ice ? p : mixIce ? p * (1 - fz) : 0, rainW = ice || mixIce ? 0 : p * (1 - fz);
     return memo[key] = { ts: time[i], t, rh, p, wind, gust, dir: (Math.atan2(x, y) * 180 / Math.PI + 360) % 360, feels: chill(t, wind), cloud: avg('cloud_cover', i),
-      snow: ice ? 0 : snow, rain: ice ? 0 : p * (1 - fz), ice: ice ? p : 0, type: p < .004 ? null : ice ? 'ice' : fz > .75 ? 'snow' : fz < .25 ? 'rain' : 'mix' };
+      snow: ice ? 0 : snow, rain: rainW, ice: iceW, type: p < .004 ? null : ice ? 'ice' : mixIce ? 'mix' : fz > .75 ? 'snow' : fz < .25 ? 'rain' : 'mix', src, tSrc: to != null ? 'measured' : 'model', pModel, snowRaw: ice ? 0 : snow, stakeF: 1, pSnow: ice ? 0 : p * fz };
   }
+  // coordinator v5: the summit stake (4 pm observer reading) is the final word on whether snow really piled up.
+  // For the hours between two readings, if the snow worked out for the summit is over 1.5 in but the stake rose much less,
+  // scale that snow down so it matches (allowing 1 in for settling). Hours after the newest reading stay as worked out,
+  // marked unconfirmed (E.stakeCheck says so).
+  // local clock time at Stowe -> unix seconds (handles daylight saving)
+  const localTs = (Y, M, D, hh) => { const g = Date.UTC(Y, M - 1, D, hh); const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit' }).formatToParts(new Date(g)).map(x => [x.type, x.value])); const off = Date.UTC(+p.year, p.month - 1, +p.day, +p.hour) - g; return (g - off) / 1000; };
+  const stakeCheck = { applied: [], pendingFrom: null, unconfirmed: null };
+  const tEnd = time[i0];
+  if (PH && past?.stake?.length) {
+    const rd = past.stake.filter(x => x && x.depth != null && /^\d{4}-\d\d-\d\d$/.test(x.d)).map(x => { const [Y, M, D] = x.d.split('-').map(Number); return { ...x, ts: localTs(Y, M, D, 16) }; }).sort((a, b) => a.ts - b.ts);
+    for (let k = 1; k < rd.length; k++) {
+      const A = rd[k - 1], B = rd[k], ix = []; for (let i = 0; i <= i0; i++) if (time[i] > A.ts && time[i] <= B.ts) ix.push(i);
+      if (!ix.length || B.ts - A.ts > 96 * 3600) continue; // qa5 fix 2: a skipped day (weekend, holiday) still gets checked
+      const S = ix.reduce((s, i) => s + at(i, STN_Z).snowRaw, 0), rise = B.depth - A.depth;
+      // qa5 fix 3: a stake that did not rise (or fell) leaves no snow; a real rise keeps 1 in for settling
+      if (S > 1.5 && rise < S * .4 - .5) { const f = clamp(rise < 1 ? Math.max(rise, 0) / S : (rise + 1) / S, 0, 1); stakeCheck.applied.push({ from: A.d, to: B.d, a: A.ts, b: B.ts, worked: S, rise, f }); }
+    }
+    if (rd.length) stakeCheck.pendingFrom = rd.at(-1).ts;
+  }
+  // qa5 fix 1e: snow in hours no stake reading covers yet is unconfirmed: score and surface get half of it, at most 2 in in all
+  let kU = 1;
+  if (PH) {
+    const a = stakeCheck.pendingFrom ?? -Infinity; let S = 0, n = 0, from = null;
+    for (let i = 0; i <= i0; i++) if (time[i] > a && PH[hourOf(i)]) { const r = at(i, STN_Z); S += r.snow; n++; from ??= time[i] - 3600; }
+    if (n) { kU = S > 0 ? Math.min(.5, 2 / S) : 1; stakeCheck.unconfirmed = { from, to: tEnd, a: Number.isFinite(a) ? a : from, snow: S, used: S * kU }; }
+  }
+  // every at() result passes through here once: stake scaling for checked hours, then the unconfirmed share
+  const U = stakeCheck.unconfirmed, at0 = at;
+  at = (i, z) => {
+    const r = at0(i, z); if (r._adj) return r; r._adj = 1; r.unconf = false;
+    if (i <= i0) {
+      const t = time[i];
+      for (const s of stakeCheck.applied) if (t > s.a && t <= s.b) { r.snow *= s.f; r.stakeF = s.f; }
+      r.snowEst = r.snow;
+      r.pEst = r.p;
+      // the snow-water share of p shrinks with the snow, so snow/water ratios and water totals stay physical (pEst keeps the full value)
+      if (U && t > U.a && t <= tEnd && PH[hourOf(i)]) { r.snow *= kU; r.p -= (r.pSnow || 0) * (1 - kU); r.unconf = true; }
+    } else { r.snowEst = r.snow; r.pEst = r.p; }
+    return r;
+  };
   // height (m) of the highest 32F crossing, or 0 when the whole mountain is below freezing
   function freezing(i) { let prev = temp(i, 3000); for (let z = 2900; z >= 400; z -= 100) { const t = temp(i, z); if (t >= 32 && prev < 32) return z + 100 * (t - 32) / (t - prev); prev = t; } return prev >= 32 ? 3000 : 0; }
   // height (m) below which falling snow has melted to rain; 0 = snow to the base
@@ -391,7 +476,19 @@ function makeEngine(fc, sf, obs, nws, now = Date.now() / 1000) {
     time.forEach((t, i) => { const o = obs?.top?.[Math.round(t / 3600)]; if (t < cut || t > now || o == null) return; const b = temp(i, STN_Z, C); if (b != null) eb.push(Math.abs(b - o)); MODELS.forEach(m => { const s = g('temperature_2m', m.id, i); if (s != null) es[m.id].push(Math.abs(s - o)); }); });
     return { n: eb.length, blend: mean(eb), models: MODELS.map(m => ({ ...m, mae: mean(es[m.id]) })) };
   }
-  return { time, i0, n, at, periods, daily, meanT, temp, freezing, snowLevel, score, cal, dayOf, hourAt };
+  // How far off were the models over the last 6 hours? Reported only: the back-test (see header) found that scaling the next
+  // hours by this did not help on held-out storms, so factor stays 1.
+  const nowcast = (() => {
+    const o = { factor: 1, until: null, reason: null, model6: null, measured6: null, hours: 0, miss: null }; if (!PH) return o;
+    let M = 0, O = 0, k = 0; for (let i = Math.max(0, i0 - 5); i <= i0; i++) { const q = PH[hourOf(i)]?.qpe; if (q == null) continue; M += precip(i); O += q; k++; }
+    if (k < 5) { o.reason = 'Not enough measured hours to compare with the models.'; return o; }
+    Object.assign(o, { model6: Math.round(M * 100) / 100, measured6: Math.round(O * 100) / 100, hours: k });
+    const r = (O + .02) / (M + .02), f = x => x.toFixed(2);
+    if (Math.max(M, O) < .05 || (r <= 2 && r >= .5)) o.reason = `Last ${k} hours: models ${f(M)} in of water, measured ${f(O)} in. They agree well enough.`;
+    else { o.miss = r < .5 ? 'over' : 'under'; o.reason = `Last ${k} hours: models had ${f(M)} in of water, ${f(O)} in was measured, so they ${o.miss === 'over' ? 'gave too much' : 'missed some'}. The hours ahead are left as the models have them: in a test on past storms, adjusting them for this did not make forecasts better.`; }
+    return o;
+  })();
+  return { time, i0, n, at, periods, stakeCheck, nowcast, past: past || null, daily, meanT, temp, freezing, snowLevel, score, cal, dayOf, hourAt };
 }
 
 // Ensembles: 6-hourly members -> per-day spread at height z
@@ -417,6 +514,7 @@ function ensemblePop(j) {
   return o; // keyed by the hour that just ended
 }
 // ===== end of engine =====
+if (typeof module !== 'undefined') module.exports = { makeEngine, ensembleDays, ensemblePop, MODELS, LV, ELS, STN_Z, wetBulb, snowOf, frozen, lerp, parseGrid, reduceDay, URL_FC, URL_SF, URL_ENS };
 
 </script>
 <script>
@@ -2474,6 +2572,665 @@ const Tabs2 = (() => {
 })();
 
 </script>
+<script>
+// past.js: what actually happened at Mount Mansfield over the last 72 hours (measured, not modelled).
+// Implements the shared Past contract in /home/claude/v5/BRIEF.md.
+//
+// Sources (all free, no key, CORS open: IEM sends Access-Control-Allow-Origin *, as does raw.githubusercontent.com):
+//  1. Precip at the point: IEM Stage IV point service  json/stage4.py  (NCEP Stage IV radar+gauge hourly QPE,
+//     with IEM's PRISM bias tweak). Hours not yet analysed come back null (never forecast). Lag about 1-2 h.
+//     IEMRE hourly (api/1/iemre/hourly.json) is NOT used: since Aug 2026 it fills future and not-yet-analysed hours
+//     with ECMWF IFS forecast values, and nothing in the reply tells which hours are which.
+//     Dry hours come back 0 (not missing), so qpe is 0 for every covered dry hour. Verified Dec 24-25 2026: Stage IV
+//     hourly values for Dec 25 00-10 UTC (0.05-0.19 in/h) match the measured ASOS hourly rain at MVL/BTV/MPV and the
+//     MMSV1 gauge in the same hours, so the overnight precipitation was real, not filled.
+//     Backup gauge: MMSV1 (Mansfield SCAN, 2,236 ft, west side) PPHRMZZ hourly precip. Lag about 2 h.
+//     MMNV1's own precip fields (PCIR2ZZ, PCIRGZZ, PPHRGZZ, PPHR5ZZ) are NOT used: PCIR* jump 6-25 in from one
+//     5-minute report to the next and drift with no rain, PPHRGZZ reports 0.5-21 "in" on dry, frozen days. Noise.
+//  2. Summit and west side, one request for all hours: IEM cgi-bin/request/hads.py (MMNV1 + MMSV1, SHEF data).
+//     MMNV1 TAIRGZZ temp (15 min), USIRGZZ wind mph, UPERGZZ peak mph, UDIRGZZ dir; SDIRZZZ daily stake at 4 pm.
+//     MMSV1 TAIRMZZ temp, XRIRMZZ RH, PPHRMZZ hourly precip (hourly).
+//  3. Stowe-side mid mountain: UVM06 "Mt. Mansfield (East)", 2,840 ft, IEM network VTWAC (UVM), 15 min, lag ~1 h.
+//     There is no live station at the Stowe base (~1,550 ft): BRNV1 "Stowe Mountain Resort (Base)" and HRDV1
+//     stopped in Dec 2021; RCHV1, BMFV1, MOSV1 are stream gauges. So base.t stays null and base.est is a labelled
+//     straight-line estimate between Morrisville-Stowe airport (MVL, 732 ft) and the mid station.
+//  4. What fell: valley ASOS present-weather codes from MVL, MPV, BTV in one request (cgi-bin/request/asos.py).
+//  5. Stake: IEM api/1/daily.json MMNV1 VT_COOP for the month (snowd) + the NWS dashboard JSON page.html uses.
+//  6. Snowfall reports: CoCoRaHS + COOP mornings within 25 mi (api/1/daily.json) and spotter LSRs, as in extras.js.
+const Past = (() => {
+  const IEM = 'https://mesonet.agron.iastate.edu/', LAT = 44.5437, LON = -72.8143, SPAN = 90, TZ = 'America/New_York';
+  const NWS_STAKE = 'https://raw.githubusercontent.com/nwsmatthewclay/NWS_SA_Dashboard/main/outputs/vt_snow_depth_status.json';
+  const FT = { top: 3944, west: 2236, uvm: 2840, mvl: 732, base: 1550 };
+  const VALLEY = ['MVL', 'MPV', 'BTV']; // nearest first: Morrisville-Stowe, Montpelier, Burlington
+  const KEY = 'mansfield.past2'; // v5.1: new key so gusts saved under the old, looser filter are dropped
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+  const save = v => { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch {} };
+  const num = v => v == null || v === '' || v === 'M' || v === 'null' ? null : v === 'T' ? 0.001 : Number.isFinite(+v) ? +v : null;
+  const r1 = v => v == null ? null : Math.round(v * 10) / 10, r2 = v => v == null ? null : Math.round(v * 100) / 100;
+  const ymdUTC = ms => new Date(ms).toISOString().slice(0, 10);
+  const ymdLocal = ms => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(ms);
+  const iso = ms => new Date(ms).toISOString().slice(0, 16) + 'Z';
+  const hourEnd = ms => Math.ceil(ms / 36e5); // a report at 05:03 belongs to the hour ending 06:00; one at 06:00 to the hour ending 06:00
+  const utc = s => Date.parse(s.replace(' ', 'T').replace(/Z?$/, 'Z')); // "2026-12-25 05:03:00" or "2026-12-25T05:03Z"
+  const miles = (la, lo) => { const k = Math.PI / 180; return Math.hypot((lo - LON) * k * Math.cos(LAT * k), (la - LAT) * k) * 3958.8; };
+
+  async function get(u, kind = 'json') {
+    const c = new AbortController(), t = setTimeout(() => c.abort(), 12000);
+    try { const r = await fetch(u, { signal: c.signal }); if (!r.ok) throw Error('HTTP ' + r.status); return kind === 'json' ? await r.json() : await r.text(); }
+    finally { clearTimeout(t); }
+  }
+  const csv = tx => { const L = String(tx).trim().split(/\r?\n/), h = L.shift().split(','); return L.map(l => { const v = l.split(','), o = {}; h.forEach((k, i) => o[k] = v[i]); return o; }); };
+
+  // ---- 1. Stage IV hourly precip, one small request per UTC day; days 2+ days old are kept for good
+  async function stage4(C, nowMs) {
+    const days = [0, 1, 2, 3, 4].map(k => ymdUTC(nowMs - k * 864e5)), keep = C.s4 || {}, next = {};
+    const res = await Promise.allSettled(days.map(async (d, k) => {
+      if (k >= 2 && keep[d]?.done) { next[d] = keep[d]; return; }
+      try { const j = await get(`${IEM}json/stage4.py?lat=${LAT}&lon=${LON}&valid=${d}&tz=UTC`), v = {}; for (const x of j.data || []) { const p = num(x.precip_in); if (p != null) v[Date.parse(x.end_valid) / 36e5] = p; } next[d] = { v, done: k >= 2 }; }
+      catch (e) { if (keep[d]) next[d] = keep[d]; throw e; }
+    }));
+    C.s4 = next; const bad = res.find(r => r.status === 'rejected'); if (bad) throw bad.reason;
+  }
+
+  // ---- 2. MMNV1 + MMSV1 SHEF reports in one request; only the hours since the last fetch (less 4 h) are asked again
+  async function hads(C, nowH) {
+    const have = C.hads || {}, last = Math.max(0, ...Object.keys(have).map(Number)), from = Math.max(nowH - SPAN - 1, last ? last - 4 : 0);
+    const tx = await get(`${IEM}cgi-bin/request/hads.py?stations=MMNV1&stations=MMSV1&sts=${iso(from * 36e5)}&ets=${iso((nowH + 1) * 36e5)}&what=txt&delim=comma&threshold=`, 'text');
+    const acc = {};
+    for (const r of csv(tx)) {
+      const t = utc(r.utc_valid); if (!Number.isFinite(t)) continue; const h = hourEnd(t), a = acc[h] ||= { tt: -1, mt: -1, w: [], g: [] };
+      if (r.station === 'MMNV1') {
+        const T = num(r.TAIRGZZ); if (T != null && T > -60 && T < 90 && t > a.tt) { a.top = T; a.tt = t; }
+        const w = num(r.USIRGZZ), g = num(r.UPERGZZ), d = num(r.UDIRGZZ);
+        if (w != null && w >= 0 && w < 200) { a.w.push(w); if (d != null) a.dir = d; }
+        if (g != null) a.g.push(g);
+        const sd = num(r.SDIRZZZ); if (sd != null && sd >= 0) { a.stake = sd; a.stakeAt = t; } // the observer's 4 pm stake reading
+      } else if (r.station === 'MMSV1') {
+        const T = num(r.TAIRMZZ), rh = num(r.XRIRMZZ), p = num(r.PPHRMZZ);
+        if (T != null && T > -60 && T < 100 && t >= a.mt) { a.west = T; a.mt = t; if (rh != null && rh >= 0 && rh <= 100) a.rh = rh; }
+        if (p != null && p >= 0 && p < 3) a.wp = p;
+      }
+    }
+    if (last && have[from]) delete acc[from]; // qa5 fix 11: a lone report exactly on the boundary must not replace a full saved hour
+    for (const [h, a] of Object.entries(acc)) {
+      const wind = a.w.length ? a.w.reduce((s, x) => s + x, 0) / a.w.length : null;
+      // the summit anemometer's peak channel throws spikes of 150-220 mph in 50 mph winds (rime); keep a gust only if believable
+      const ok = a.g.filter(g => g >= 0 && g <= 120 && (wind == null || (g >= wind && g <= wind * 1.7 + 15))); // coordinator v5: real gust factors are 1.2-1.7; a looser test let 126-137 mph rime spikes through on Dec 23-24 2026
+      have[h] = { top: a.top ?? have[h]?.top ?? null, wind: r1(wind) ?? have[h]?.wind ?? null, gust: ok.length ? Math.max(...ok) : have[h]?.gust ?? null, dir: a.dir ?? have[h]?.dir ?? null, west: a.west ?? have[h]?.west ?? null, rh: a.rh ?? have[h]?.rh ?? null, wp: a.wp ?? have[h]?.wp ?? null, stake: a.stake ?? have[h]?.stake ?? null, stakeAt: a.stakeAt ?? have[h]?.stakeAt ?? null };
+    }
+    C.hads = have;
+  }
+
+  // ---- 3. UVM06 (Stowe side, 2,840 ft), one file per local day; finished days are kept
+  async function uvm(C, nowMs) {
+    const days = [0, 1, 2, 3, 4].map(k => ymdLocal(nowMs - k * 864e5)), keep = C.uvm || {}, next = {};
+    const res = await Promise.allSettled(days.map(async (d, k) => {
+      if (k >= 2 && keep[d]?.done) { next[d] = keep[d]; return; }
+      try { const j = await get(`${IEM}api/1/obhistory.json?station=UVM06&network=VTWAC&date=${d}`), v = {}, at = {}; for (const x of j.data || []) { const t = utc(x.utc_valid), h = hourEnd(t), T = num(x.tmpf); if (T == null || T < -60 || T > 100 || (at[h] && at[h] > t)) continue; at[h] = t; v[h] = [r1(T), num(x.relh) == null ? null : Math.round(num(x.relh))]; } next[d] = { v, done: k >= 2 }; }
+      catch (e) { if (keep[d]) next[d] = keep[d]; throw e; }
+    }));
+    C.uvm = next; const bad = res.find(r => r.status === 'rejected'); if (bad) throw bad.reason;
+  }
+
+  // ---- 4. valley ASOS: temps, hourly precip and present weather for MVL, MPV, BTV in one request
+  async function asos(C, nowH) {
+    const have = C.asos || {}, last = Math.max(0, ...Object.keys(have).map(Number)), from = Math.max(nowH - SPAN - 1, last ? last - 3 : 0);
+    const tx = await get(`${IEM}cgi-bin/request/asos.py?${VALLEY.map(s => 'station=' + s).join('&')}&data=tmpf&data=p01i&data=wxcodes&sts=${iso(from * 36e5)}&ets=${iso((nowH + 1) * 36e5)}&tz=Etc/UTC&format=onlycomma&latlon=no&elev=no&missing=null&trace=T&direct=no&report_type=3&report_type=4`, 'text');
+    const acc = {};
+    for (const r of csv(tx)) {
+      const t = utc(r.valid); if (!Number.isFinite(t) || !VALLEY.includes(r.station)) continue; const h = hourEnd(t), a = (acc[h] ||= {})[r.station] ||= { tt: -1, wx: [] }, min = new Date(t).getUTCMinutes();
+      const T = num(r.tmpf); if (T != null && t > a.tt) { a.t = T; a.tt = t; }
+      if (r.wxcodes && r.wxcodes !== 'null') for (const w of r.wxcodes.split(' ')) if (!a.wx.includes(w)) a.wx.push(w);
+      if (min >= 45 && num(r.p01i) != null) a.p = num(r.p01i); // the routine report near :54 carries the hour's total; specials carry part-hours
+    }
+    if (last && have[from]) delete acc[from]; // qa5 fix 11
+    for (const [h, s] of Object.entries(acc)) { have[h] = have[h] || {}; for (const [st, a] of Object.entries(s)) have[h][st] = { t: a.t ?? null, wx: a.wx.join(' ') || null, p: a.p ?? null }; }
+    C.asos = have;
+  }
+
+  // ---- 5. stake: IEM COOP daily for this month (and last month early on), plus the NWS dashboard file
+  async function stake(C, nowMs) {
+    const d = new Date(nowMs), months = [[d.getUTCFullYear(), d.getUTCMonth() + 1]]; if (d.getUTCDate() <= 15) { const p = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1)); months.unshift([p.getUTCFullYear(), p.getUTCMonth() + 1]); }
+    const out = {}, errs = [];
+    await Promise.all([
+      ...months.map(([y, m]) => get(`${IEM}api/1/daily.json?station=MMNV1&network=VT_COOP&year=${y}&month=${m}`).then(j => { for (const x of j.data || []) if (num(x.snowd) != null) out[x.date] = { d: x.date, depth: num(x.snowd), src: 'IEM COOP MMNV1' }; }, e => errs.push('IEM stake: ' + e.message))),
+      get(NWS_STAKE + '?v=' + Math.floor(nowMs / 36e5)).then(j => { const dd = j.observed_date_label || j.current_observation, v = num(j.current_depth_in); if (dd && v != null && !out[dd]) out[dd] = { d: dd, depth: v, src: 'NWS BTV' }; if (j.normal_depth_in != null) C.stakeNormal = r1(j.normal_depth_in); }, e => errs.push('NWS stake: ' + e.message))
+    ]);
+    const list = Object.values(out).sort((a, b) => a.d < b.d ? -1 : 1).filter(x => x.d >= ymdLocal(nowMs - 20 * 864e5));
+    if (list.length) C.stake = list; if (errs.length) throw Error(errs.join('; '));
+  }
+
+  // ---- 6. measured snowfall reports within 25 miles (CoCoRaHS + NWS co-op mornings, spotter reports)
+  async function reports(C, nowMs) {
+    if (!C.sites || nowMs - C.sites.t > 30 * 864e5) {
+      const s = {}; for (const n of ['VT_COCORAHS', 'VT_COOP']) for (const f of (await get(`${IEM}geojson/network/${n}.geojson`)).features) { const [lo, la] = f.geometry.coordinates, mi = miles(la, lo); if (mi <= 25 && f.id !== 'MMNV1') s[f.id] = [Math.round(mi * 10) / 10, f.properties.elevation == null ? null : Math.round(f.properties.elevation * 3.28084)]; }
+      C.sites = { t: nowMs, s };
+    }
+    const S = C.sites.s, rows = async d => (await Promise.all(['VT_COCORAHS', 'VT_COOP'].map(n => get(`${IEM}api/1/daily.json?network=${n}&date=${d}`)))).flatMap(j => j.data || []).filter(r => S[r.station] && num(r.snow) != null);
+    let day = ymdLocal(nowMs), R = await rows(day); if (R.length < 3) { day = ymdLocal(nowMs - 864e5); R = await rows(day); }
+    const out = R.map(r => ({ name: r.name, dist: S[r.station][0], ft: S[r.station][1], snow24: num(r.snow), depth: num(r.snowd), precip: num(r.precip), when: day, src: /^VT-/.test(r.station) ? 'CoCoRaHS' : 'NWS co-op' }));
+    try { for (const f of (await get(`${IEM}geojson/lsr.geojson?states=VT&hours=48`)).features) { const p = f.properties, mi = miles(p.lat, p.lon); if (/^SNOW/.test(p.typetext) && p.source !== 'CoCoRaHS' && num(p.magnitude) != null && mi <= 25) out.push({ name: p.city, dist: Math.round(mi * 10) / 10, ft: null, snow24: num(p.magnitude), depth: null, precip: null, when: p.valid, src: 'Spotter: ' + p.source }); } } catch (e) { C._lsrErr = e.message; }
+    C.reports = out.sort((a, b) => a.dist - b.dist);
+  }
+
+  // ---- what fell at the summit: explicit rules, best evidence first.
+  // Inputs: qpe (in), top = summit temp F at the end of the hour, hist = summit temps of the 3 hours before,
+  // V = valley stations {stn: {t, wx, p}} for the hour, nearest first.
+  const isP = w => /(RA|DZ|SN|SG|PL|GS|GR|IC|UP)/.test(w || '');
+  function classify(qpe, top, hist, V) {
+    const wx = VALLEY.map(s => V?.[s]?.wx).filter(Boolean).join(' '), vt = VALLEY.map(s => V?.[s]?.t).find(t => t != null) ?? null;
+    const has = re => re.test(wx), rain = has(/(^|[\s+-])(RA|DZ|SHRA)/), snow = has(/(SN|SG|GS)/), frz = has(/FZ(RA|DZ)/), sleet = has(/(PL|IC)/);
+    const wetValley = isP(wx);
+    // Rule 0. Nothing measured and nothing reported: dry hour. Unknown if neither source answered.
+    if ((qpe == null || qpe < 0.005) && !wetValley) return qpe == null && !Object.keys(V || {}).length ? [null, 'no precip data'] : ['none', qpe == null ? 'no valley precip reported' : 'radar/gauge: dry'];
+    const tag = `summit ${top == null ? '?' : Math.round(top) + '°F'}${wx ? ', valley ' + wx : ''}`;
+    // Rule 1. No summit thermometer: use the valley codes alone (weakest evidence).
+    if (top == null) return [frz || sleet ? 'ice' : snow && rain ? 'mix' : snow ? 'snow' : rain ? 'rain' : null, 'valley codes only: ' + (wx || 'none')];
+    // Rule 2. Freezing rain or sleet reported in a valley means a warm layer aloft: ice at a summit at or below 33 F.
+    if ((frz || sleet) && top <= 33) return ['ice', tag + ' (warm layer aloft)'];
+    // Rule 3. Summit at 36 F or warmer: anything falling is rain up top.
+    if (top >= 36) return ['rain', tag];
+    // Rule 4. Summit 33 to 35.9 F: wet snow and rain together, unless the valleys report only rain.
+    if (top >= 33) return rain && !snow ? ['rain', tag] : ['mix', tag];
+    // Rule 5. Summit below 33 F.
+    //  a. Valleys snowing, or no type reported: snow.
+    //  b. Valleys raining at 34 F or warmer: the freezing level is between valley and summit. Normally that means snow
+    //     up top, but in the first 3 hours after the summit drops below freezing (cold air sliding in under a warm layer,
+    //     as on Dec 25 2026) sleet and freezing rain are as likely as snow: call it mix.
+    // qa5 fix 1a: for 6 h after the summit drops below 33F, while any valley still reports rain or drizzle, call it mix
+    const freshCold = (hist || []).slice(0, 6).some(t => t == null || t >= 33);
+    if (rain && freshCold) return ['mix', tag + ' (just turned cold: snow, sleet or freezing rain)'];
+    return ['snow', tag];
+  }
+
+  function build(C, nowMs) {
+    const nowH = Math.floor(nowMs / 36e5), from = nowH - SPAN + 1, H = C.hads || {}, A = C.asos || {}, s4 = Object.assign({}, ...Object.values(C.s4 || {}).map(x => x.v)), U = Object.assign({}, ...Object.values(C.uvm || {}).map(x => x.v));
+    const hours = {}, notes = [], cov = { qpeFrom: null, qpeTo: null, tempFrom: null, tempTo: null }, miss = { qpe: [], top: [] };
+    for (let h = from; h <= nowH; h++) {
+      const x = H[h] || {}, v = A[h] || {}, u = U[h];
+      let qpe = s4[h] ?? null, qpeSrc = qpe == null ? null : 'stageiv';
+      if (qpe == null && x.wp != null && x.west != null && x.west >= 34) { qpe = x.wp; qpeSrc = 'gauge-mmsv1'; } // qa5 fix 4: the west-side gauge reads 0 in snow, so use it only when it is 34F+ there
+      if (qpeSrc === 'stageiv' || qpeSrc === 'gauge-mmsv1') { cov.qpeFrom ??= h; cov.qpeTo = h; } else miss.qpe.push(h);
+      if (x.top != null) { cov.tempFrom ??= h; cov.tempTo = h; } else miss.top.push(h);
+      const hist = [1, 2, 3, 4, 5, 6].map(k => H[h - k]?.top ?? null), [type, typeSrc] = classify(qpe, x.top ?? null, hist, v);
+      // mid = MMSV1 (2,236 ft = heights.mid 681 m), the only mid-height station with a long record; UVM06 (Stowe side, 2,840 ft) goes in east
+      const stn = VALLEY.find(s => v[s]) || null, mid = { t: x.west ?? null, rh: x.rh ?? null, ft: FT.west, src: x.west != null ? 'MMSV1' : null };
+      const mvlT = v.MVL?.t ?? null, ref = mid.t != null ? [mid.t, FT.west, 'MMSV1'] : u ? [u[0], FT.uvm, 'UVM06'] : null, est = mvlT != null && ref ? r1(mvlT + (ref[0] - mvlT) * (FT.base - FT.mvl) / (ref[1] - FT.mvl)) : null;
+      hours[h] = {
+        h, ts: h * 3600, qpe: qpe == null ? null : r2(qpe), qpeSrc, type, typeSrc,
+        top: { t: x.top ?? null, wind: x.wind ?? null, gust: x.gust ?? null, dir: x.dir ?? null },
+        mid, east: { t: u ? u[0] : null, rh: u ? u[1] : null, ft: FT.uvm, src: 'UVM06' }, west: { t: x.west ?? null, rh: x.rh ?? null, precip: x.wp ?? null },
+        base: { t: null, est, src: est == null ? null : 'estimate: straight line MVL 732 ft to ' + ref[2] + ' ' + ref[1] + ' ft' },
+        valley: stn ? { stn, t: v[stn].t, wx: v[stn].wx, precip: v[stn].p, all: v } : { stn: null, t: null, wx: null, precip: null, all: {} }
+      };
+    }
+    const span = a => { if (!a.length) return ''; const out = []; let s = a[0], p = a[0]; for (const h of a.slice(1).concat(null)) { if (h === p + 1) { p = h; continue; } out.push(s === p ? iso(s * 36e5) : `${iso(s * 36e5)} to ${iso(p * 36e5)}`); s = p = h; } return out.join(', '); };
+    if (miss.top.length) notes.push(`No summit temperature for hours ending ${span(miss.top)}.`);
+    if (miss.qpe.length) notes.push(`No mountain precip measurement yet for hours ending ${span(miss.qpe)} (qpe null = unknown; valley.precip has the MVL gauge).`);
+    const lag = (name, h) => h ? `${name} latest hour ending ${iso(h * 36e5)} (${Math.round((nowMs / 36e5 - h) * 10) / 10} h ago)` : `${name}: nothing yet`;
+    const lastOf = (obj, f) => Math.max(0, ...Object.entries(obj).filter(([, v]) => f(v)).map(([h]) => +h));
+    notes.push([lag('Stage IV', Math.max(0, ...Object.keys(s4).map(Number))), lag('Summit', lastOf(H, v => v.top != null)), lag('UVM06', Math.max(0, ...Object.keys(U).map(Number))), lag('MMSV1 gauge', lastOf(H, v => v.wp != null)), lag('Valley ASOS', Math.max(0, ...Object.keys(A).map(Number)))].join('; ') + '.');
+    notes.push('Stowe base (~1,550 ft, heights.base 475 m) has no live thermometer, so base.t is null; base.est is a labelled estimate between MVL (732 ft) and MMSV1.');
+    // qa5 fix 10: the observer's 4 pm stake in the SHEF feed arrives first; use it for dates the daily files don't have yet
+    const stk = [...(C.stake || [])], have = new Set(stk.map(x => x.d));
+    for (const v of Object.values(H)) if (v.stake != null && v.stakeAt) { const d = ymdLocal(v.stakeAt); if (!have.has(d)) { have.add(d); stk.push({ d, depth: v.stake, src: 'MMNV1 SHEF' }); } }
+    stk.sort((a, b) => a.d < b.d ? -1 : 1);
+    // qa5 fix 6: fetchedAt is when the measurements were last loaded, not when the page was built
+    return { fetchedAt: C.savedAt ?? nowMs, builtAt: nowMs, heights: { top: 1202, mid: 681, base: 475 }, hours, stake: stk, stakeNormal: C.stakeNormal ?? null, reports: C.reports || [], coverage: cov, notes };
+  }
+
+  async function run() {
+    const nowMs = Date.now(), nowH = Math.floor(nowMs / 36e5), C = load(), errs = [];
+    const slow = (k, f) => !C['t_' + k] || nowMs - C['t_' + k] > 60 * 6e4 ? f().then(() => { C['t_' + k] = nowMs; }) : Promise.resolve(); // stake and reports change once a day: ask hourly
+    const jobs = { 'Stage IV precip': stage4(C, nowMs), 'Summit/west stations': hads(C, nowH), 'UVM06 mid station': uvm(C, nowMs), 'Valley ASOS': asos(C, nowH), 'Stake': slow('stake', () => stake(C, nowMs)), 'Snowfall reports': slow('reports', () => reports(C, nowMs)) };
+    const res = await Promise.allSettled(Object.values(jobs)); Object.keys(jobs).forEach((k, i) => { if (res[i].status === 'rejected') errs.push(`${k} did not load (${res[i].reason?.name === 'AbortError' ? 'timed out' : res[i].reason?.message || 'error'}); using what was saved.`); });
+    if (C._lsrErr) { errs.push('Spotter reports did not load: ' + C._lsrErr); delete C._lsrErr; }
+    if (res.some(r => r.status === 'fulfilled')) C.savedAt = nowMs;
+    const old = nowH - SPAN - 6; for (const k of ['hads', 'asos']) for (const h in C[k] || {}) if (+h < old) delete C[k][h];
+    save(C);
+    if (res.every(r => r.status === 'rejected') && !Past.data) throw Error('no observation data');
+    Past.data = build(C, nowMs); Past.data.notes.unshift(...errs);
+    try { Past.onUpdate?.(); } catch (e) { console.error('[past] onUpdate', e); }
+    return Past.data;
+  }
+
+  // show the saved measurements at once on launch (refreshed by run() a moment later)
+  function init() { try { const C = load(); if (C.hads && Object.keys(C.hads).length) { const d = build(C, Date.now()); d.notes.unshift('Showing saved measurements while new ones load.'); return d; } } catch (e) { console.warn('[past] saved', e); } return null; }
+  return { jobs: { past: { every: 10, run } }, data: init(), onUpdate: null, _t: { classify, build, csv, hourEnd, num } };
+})();
+if (typeof window !== 'undefined') window.Past = Past;
+if (typeof module !== 'undefined' && module.exports) module.exports = Past;
+
+</script>
+<script>
+// ===== History: what actually happened on the mountain over the last 3 days, and what the forecast had said. =====
+// Needs window.APP (page.html) and the global Past (past.js, see v5/BRIEF.md). Explain (explain.js) is optional.
+// Reads engine.js globals MODELS / LAT / LON when present, for the "forecast issued the day before" check.
+// Use:  History.mountHome(document.getElementById('dy-home'))  once, after Days.mount(). It keeps a small
+//       "What actually happened" strip just above the 10-day list (re-inserted after every Days redraw),
+//       and owns a full-screen past-day sheet at #past-YYYY-MM-DD (same look as the #day- sheet).
+// Hours: Past.data.hours[h] describes the hour ENDING at h*3600 (same as engine E.at). Rows are labelled by the
+//       hour they START: temperature is the reading at that clock time; precipitation and wind are for the hour after.
+const HISTORY_CSS = `
+.hs{margin:0 0 14px}
+.hs-hd{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 8px}
+.hs-hd h2{font-size:18px;font-weight:600;margin:0;display:flex;align-items:center;gap:2px;white-space:nowrap}
+.hs-asof{font-size:14px;color:var(--dim);margin:-4px 0 8px}.hs-notes{font-size:15px;color:var(--dim);margin:8px 2px 0;padding-left:18px}
+.hs-hd h2 small{font-size:14px;font-weight:500;color:var(--dim);margin-left:6px}
+.hs-stk{font-size:15px;color:var(--dim);display:flex;align-items:center;gap:2px;white-space:nowrap}
+.hs-stk b{color:var(--ink);font-weight:600}
+.hs-row{display:flex;gap:8px;overflow-x:auto;-webkit-overflow-scrolling:touch;scroll-snap-type:x proximity;padding:0 0 4px;margin:0 -16px;padding-inline:16px;scrollbar-width:none}
+.hs-row::-webkit-scrollbar{display:none}
+.hs-card{flex:1 0 170px;max-width:240px;scroll-snap-align:start;display:flex;flex-direction:column;gap:2px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 11px 10px;color:var(--ink);text-decoration:none;font-size:15px;line-height:1.3;min-height:44px}
+.hs-card:hover{background:var(--soft)}
+.hs-card:focus-visible{outline:3px solid var(--bar);outline-offset:-3px}
+.hs-card.hs-hot{border-color:#9cc7e6;box-shadow:inset 0 3px 0 var(--bar)}
+.hs-l{display:flex;justify-content:space-between;align-items:baseline;gap:0 6px;flex-wrap:wrap}
+.hs-l b{font-size:16px;font-weight:600;white-space:nowrap}
+.hs-l span{font-size:14px;color:var(--dim);white-space:nowrap}
+.hs-at{display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap}.hs-at .hs-t{font-size:15px}
+.hs-amt{font-size:19px;font-weight:700;line-height:1.2;white-space:normal}
+.hs-amt small{font-size:14px;font-weight:500;color:var(--dim)}
+.hs-t{color:var(--dim);white-space:nowrap}.hs-t b{color:var(--ink);font-weight:600}
+.hs-miss{font-size:14px;font-weight:600;color:#a51e30;line-height:1.25}
+.hs-x{font-size:14px;color:var(--dim)}
+.hs-v{font-size:15px;color:var(--ink);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.hs-msg{background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-size:15px;color:var(--dim)}
+.hs .r,.hs-sh .r{color:var(--rain)}.hs .b,.hs-sh .b{color:var(--blue)}.hs .i,.hs-sh .i{color:var(--ice)}.hs .m,.hs-sh .m{color:var(--mix)}
+/* past-day sheet: reuses .dy-sheet/.dy-bar/.dy-body/.dy-card/.dy-tbl from days.js */
+.hs-tag{display:inline-block;font-size:14px;font-weight:600;line-height:1;padding:5px 8px;border-radius:5px;white-space:nowrap;background:#e9eaee;color:#3b4049;vertical-align:2px}
+.hs-tag.ok{background:#e4f4e8;color:#1d6b34}.hs-tag.bad{background:#fdecee;color:#a51e30}.hs-tag.more{background:#e8f2fa;color:#0b5f94}
+.hs-meas{display:inline-block;font-size:14px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;padding:3px 7px;border-radius:4px;background:#e4f4e8;color:#1d6b34;vertical-align:2px}
+.hs-meas.fc{background:#efeaf8;color:#55348f}
+.hs-sum h2{font-size:23px;line-height:1.2;margin:0 0 6px}
+.hs-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;margin:12px 0 0;padding:0}
+.hs-facts div{border-top:1px solid var(--line);padding-top:8px}
+.hs-facts dt{font-size:14px;color:var(--dim)}.hs-facts dd{margin:0;font-size:19px;font-weight:600;line-height:1.25}
+.hs-facts dd small{display:block;font-size:14px;font-weight:500;color:var(--dim)}
+@media(min-width:620px){.hs-facts{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.hs-vs{display:grid;gap:0}
+.hs-vs>div{padding:12px 16px;border-top:1px solid var(--line)}.hs-vs>div:first-child{border-top:0}
+.hs-vs h4{margin:0 0 6px;font-size:17px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hs-vs p{margin:4px 0 0;font-size:16px}
+.hs-vs .hs-why{color:var(--dim);font-size:15px}
+.hs-two{display:grid;grid-template-columns:5.6em minmax(0,1fr);gap:4px 10px;margin:0;font-size:16px}
+.hs-two dt{color:var(--dim)}.hs-two dd{margin:0;font-weight:600}
+.hs-ch{position:relative}
+.hs-ch svg{display:block;width:100%;height:auto;touch-action:pan-y}
+.hs-ch text{font:500 14px Barlow,system-ui,sans-serif;fill:var(--dim)}
+.hs-ch text.k{fill:var(--ink);font-weight:600}
+.hs-read{min-height:48px;padding:8px 16px;border-top:1px solid var(--line);font-size:15px;color:var(--dim)}
+.hs-read b{color:var(--ink);font-weight:600}
+.hs-key{display:flex;flex-wrap:wrap;gap:4px 16px;padding:10px 16px 12px;font-size:15px;color:var(--dim);border-top:1px solid var(--line)}
+.hs-key i{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:6px}
+.hs-key s{display:inline-block;width:22px;height:0;border-top:3px solid;vertical-align:4px;margin-right:6px;text-decoration:none}
+.hs-gap{color:#a3a8b1;font-weight:500}
+.hs-tb td.hs-c{background:#eaf3fb}.hs-tb td.hs-w{background:#fdeaec}
+.hs-tb td b{font-weight:600}
+.hs-tbw{overflow-x:auto}.hs-tb{font-size:16px}.hs-tb td,.hs-tb th{padding:7px 3px}.hs-tb tbody th{padding-left:10px}.hs-tb td:last-child{padding-right:8px}
+.hs-tb .hs-fc{display:block;font-size:14px;color:#55348f;font-weight:500;white-space:nowrap}
+.hs-cap{font-size:15px;color:var(--dim);margin:8px 2px 0}
+@media(min-width:701px){.hs-row{margin:0;padding:0 0 4px}.hs-card{flex:1 1 0;min-width:150px}}
+@media(max-width:380px){.hs-hd h2{font-size:17px}.hs-tb{font-size:15px}.hs-tb td{padding:7px 1px}.hs-tb tbody th{padding-left:6px}}
+`;
+const History = (() => {
+  const A = () => window.APP, X = k => { try { const x = typeof Explain !== 'undefined' ? Explain : window.Explain; return x?.button(k) ?? ''; } catch { return ''; } };
+  const PD = () => { try { return (typeof Past !== 'undefined' ? Past : window.Past)?.data || null; } catch { return null; } };
+  const G = (n, d) => { try { const v = (0, eval)(n); return v ?? d; } catch { return d; } }; // engine.js globals if loaded
+  const tzF = o => new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', ...o });
+  const dF = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }), hF = tzF({ hour: 'numeric', hourCycle: 'h23' });
+  const dayOf = ts => dF.format(ts * 1000), hourAt = ts => +hF.format(ts * 1000) % 24;
+  const addDay = (d, k) => new Date(Date.parse(d + 'T12:00Z') + k * 864e5).toISOString().slice(0, 10);
+  const lt = (d, h) => { try { return A().lt(d, h); } catch { const g = Date.parse(`${d}T${String(h).padStart(2, '0')}:00:00Z`) / 1000; for (const o of [5, 4]) if (hourAt(g + o * 3600) === h && dayOf(g + o * 3600) === d) return g + o * 3600; return g + 5 * 3600; } };
+  const nowS = () => Date.now() / 1000;
+  const wd = d => A().fW(A().noon(d)), wdl = d => A().fWd(A().noon(d)), md = d => A().fMD(A().noon(d));
+  const hh = ts => { const s = A().fH(ts); return s === '12pm' ? 'Noon' : s === '12am' ? 'Midnight' : s.replace(/(am|pm)$/, ' $1'); };
+  const hl = ts => hh(ts).toLowerCase();
+  const deg = t => A().deg(t), r0 = Math.round, wet = x => A().wet(x);
+  const w2 = x => x.toFixed(2).replace(/^0/, '') + '″', nn = v => v != null && Number.isFinite(v);
+  const C8 = d => ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(d / 45) % 8];
+  const TC = { snow: '#1584c7', rain: '#c8283c', mix: '#7d55b5', ice: '#a8571a', x: '#9aa0aa' };
+  const TW = { snow: 'snow', rain: 'rain', mix: 'mixed rain and snow', ice: 'freezing rain or sleet' };
+  const TCL = { snow: 'b', rain: 'r', mix: 'm', ice: 'i' };
+  const IC = { l: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>', r: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>' };
+  const store = { get(k) { try { return JSON.parse(localStorage.getItem('mansfield.hs.' + k)); } catch { return null; } }, set(k, v) { try { localStorage.setItem('mansfield.hs.' + k, JSON.stringify(v)); } catch {} } };
+  const SNOW_RATIO = 10; // inches of snow per inch of water, only for rough estimates from measured water (labelled)
+
+  // ---- help text
+  const HELP = {
+    hsMeasured: { title: 'Measured vs model', short: 'Measured numbers come from instruments on and around the mountain. Model numbers are what the forecast computers worked out.', long: 'Temperature and wind marked "measured" come from the summit weather station on Mount Mansfield (3,944 ft) and the station on the west side at 2,236 ft. The base figure, where shown, comes from the nearest valley station and is adjusted to nothing: it is what that thermometer read.\n\nFor hours that are over, the rest of the app used to show what the models had predicted for them. Models can be wrong: on Dec 24 they put 1.5 to 3 inches of water over the mountain, but the summit stayed above freezing until midnight and the rain had stopped by then. This page shows only measurements for the past, and shows a gap where no reading came in. A gap is not zero.' },
+    hsRadar: { title: 'Precipitation from radar', short: 'How much rain or melted snow fell each hour, estimated from weather radar and corrected with rain gauges. It is a measurement-based estimate, not a forecast.', long: 'There is no reliable heated rain gauge on the summit, so the hourly amount comes from NOAA\'s Multi-Radar Multi-Sensor analysis (MRMS) or the Stage IV analysis, which turn radar echoes into inches of water and then adjust them to nearby gauges. It is given as inches of water: 0.10 inch of water is about 1 inch of average snow, or 1.5 inches of fluffy snow.\n\nRadar can miss shallow upslope snow on the mountain and can over-count wet snow and melting layers, so treat small amounts as rough. What fell (snow, rain, mix) is worked out from the summit thermometer and the weather that valley stations reported.' },
+    hsStake: { title: 'The summit snow stake', short: 'A measured depth of snow on the ground near the summit, read once a day. The change from one day to the next is the best real measure of new snow.', long: 'The stake near the top of Mount Mansfield (about 3,900 ft) has been read for over 70 years. Depth goes up with new snow and down when snow settles, melts or is rained on. So a rise is new snow, but a fall does not mean nothing fell: on a rainy day the depth can drop even while it rains.\n\nThe stake is read once a day at about 4 pm, so a change runs from 4 pm one day to 4 pm the next (shown as 4 pm→4 pm). Snow worked out from radar for hours after the latest reading is marked unconfirmed until the next one.' },
+    hsFcCheck: { title: 'Forecast vs what happened', short: 'What the forecast models said the day before, next to what was measured. It shows when to trust the forecast and when to be careful.', long: 'For each hour that is over, Open-Meteo keeps the forecast each model made about one day earlier (24 to 47 hours before). The app blends the same seven models it uses for the forecast, weighted the same way, and adds them up for each day (7 am to 7 pm) and night (7 pm to 7 am).\n\nThe snow range is the middle half of the models. Snow from measurements is estimated from the stake when it rose, or from measured water at about 10 inches of snow per inch of water when the stake is missing. Mountain forecasts miss most often on rain versus snow, when the temperature is close to freezing.' }
+  };
+
+  // ---- the forecast issued the day before (Open-Meteo previous runs)
+  const modelList = () => G('MODELS', null) || [{ id: 'gfs_hrrr', pw: 2 }, { id: 'ncep_nbm_conus', pw: 2 }, { id: 'gem_seamless', pw: 1.5 }, { id: 'ecmwf_ifs025', pw: 1.5 }, { id: 'ecmwf_aifs025_single', pw: 1 }, { id: 'icon_seamless', pw: 1 }, { id: 'gfs_global', pw: 1 }];
+  const PREV_URL = () => `https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${G('LAT', 44.5437)}&longitude=${G('LON', -72.8143)}&elevation=1202&past_days=5&forecast_days=1&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timeformat=unixtime&timezone=America%2FNew_York&hourly=precipitation_previous_day1,snowfall_previous_day1,temperature_2m_previous_day1&models=${modelList().map(m => m.id).join(',')}`;
+  let prev = store.get('prev'); if (!prev || !prev.h) prev = { at: 0, h: {} };
+  async function fetchPrev() {
+    const c = new AbortController(), t = setTimeout(() => c.abort(), 12000); let j;
+    try { const r = await fetch(PREV_URL(), { signal: c.signal }); if (!r.ok) throw Error('HTTP ' + r.status); j = await r.json(); } finally { clearTimeout(t); }
+    const H = j?.hourly; if (!H?.time) throw Error('no hourly data');
+    const ms = modelList(), one = ms.length === 1, out = {};
+    const col = (v, id) => H[`${v}_previous_day1_${id}`] ?? (one ? H[`${v}_previous_day1`] : null);
+    const now = nowS();
+    H.time.forEach((ts, k) => {
+      if (ts > now + 3600) return; const h = Math.round(ts / 3600), pm = {}, sm = {}; let tp = [], any = false;
+      for (const m of ms) { const p = col('precipitation', m.id)?.[k], s = col('snowfall', m.id)?.[k], tt = col('temperature_2m', m.id)?.[k]; if (nn(p)) { pm[m.id] = p; any = true; } if (nn(s)) sm[m.id] = s; if (nn(tt)) tp.push(tt); }
+      if (any || tp.length) out[h] = { pm, sm, t: tp.length ? tp.reduce((a, b) => a + b, 0) / tp.length : null };
+    });
+    if (!Object.keys(out).length) throw Error('previous runs returned no values');
+    const keep = Math.round(now / 3600) - 24 * 8, h2 = {}; for (const [k, v] of Object.entries({ ...prev.h, ...out })) if (+k >= keep) h2[k] = v;
+    prev = { at: Date.now(), h: h2 }; store.set('prev', prev); render();
+  }
+  const jobs = { prev: { every: 60, run: fetchPrev } };
+  let prevBusy = false, prevNext = 0;
+  function prevTick() { if (prevBusy || Date.now() < prevNext || (typeof document !== 'undefined' && document.hidden)) return; prevBusy = true; fetchPrev().then(() => { prevNext = Date.now() + 60 * 6e4; }, e => { console.warn('[mansfield] history: forecast check', e); prevNext = Date.now() + 5 * 6e4; }).finally(() => { prevBusy = false; }); }
+
+  // ---- adding up a stretch of hours [a, b) (unix seconds, hour starts)
+  const H = () => PD()?.hours || {};
+  const hEnds = (a, b) => { const o = []; for (let s = a; s < b; s += 3600) o.push(Math.round(s / 3600) + 1); return o; };
+  function measured(a, b) {
+    const hs = H(), ends = hEnds(a, Math.min(b, Math.floor(nowS() / 3600) * 3600)), seg = [];
+    let water = 0, nq = 0, gust = null, wind = null; const byT = { snow: 0, rain: 0, mix: 0, ice: 0, x: 0 }, T = { top: [], mid: [], base: [] };
+    let firstWet = null, lastWet = null;
+    for (const h of ends) {
+      const x = hs[h]; if (!x) continue;
+      if (nn(x.qpe)) { nq++; water += x.qpe; if (x.qpe >= .005) { const ty = x.type || 'x'; byT[ty] = (byT[ty] || 0) + x.qpe; if (x.qpe >= .01) { firstWet ??= h; lastWet = h; const L = seg.at(-1); if (L && L.t === ty) { L.w += x.qpe; L.b = h; } else seg.push({ t: ty, w: x.qpe, a: h, b: h }); } } }
+      if (nn(x.top?.gust)) gust = Math.max(gust ?? -1, x.top.gust); if (nn(x.top?.wind)) wind = Math.max(wind ?? -1, x.top.wind);
+    }
+    for (let h = Math.round(a / 3600); h <= Math.round(Math.min(b, nowS()) / 3600); h++) { const x = hs[h]; if (!x) continue; for (const k of ['top', 'mid', 'base']) if (nn(x[k]?.t)) T[k].push({ h, t: x[k].t }); }
+    const mm = v => v.length ? { lo: Math.min(...v.map(q => q.t)), hi: Math.max(...v.map(q => q.t)) } : null;
+    const main = Object.entries(byT).filter(([k]) => k !== 'x').sort((p, q) => q[1] - p[1])[0];
+    return { a, b, n: ends.length, nq, water, byT, seg: seg.filter(s => s.w >= .02), gust, wind, top: mm(T.top), mid: mm(T.mid), base: mm(T.base), T, firstWet, lastWet, main: main && main[1] >= .02 ? main[0] : (water >= .02 ? 'x' : null), snowW: byT.snow + byT.mix * .5 };
+  }
+  function forecastOf(a, b) {
+    const ms = modelList(), ends = hEnds(a, b), per = {}; let got = 0, tl = [];
+    for (const m of ms) per[m.id] = { p: 0, s: 0, n: 0 };
+    for (const h of ends) { const x = prev.h[h]; if (!x) continue; got++; if (nn(x.t)) tl.push(x.t); for (const m of ms) if (nn(x.pm[m.id])) { per[m.id].p += x.pm[m.id]; per[m.id].s += x.sm[m.id] || 0; per[m.id].n++; } }
+    if (!ends.length || got < ends.length * .6) return null;
+    const ok = ms.filter(m => per[m.id].n >= ends.length * .6); if (!ok.length) return null;
+    const W = ok.reduce((s, m) => s + (m.pw || 1), 0), p = ok.reduce((s, m) => s + per[m.id].p * (m.pw || 1), 0) / W, s = ok.reduce((t, m) => t + per[m.id].s * (m.pw || 1), 0) / W;
+    const ss = ok.map(m => per[m.id].s).sort((x, y) => x - y), q = f => { const i = (ss.length - 1) * f, lo = Math.floor(i); return ss[lo] + (ss[Math.ceil(i)] - ss[lo]) * (i - lo); };
+    return { p, s, lo: q(.25), hi: q(.75), n: ok.length, tmin: tl.length ? Math.min(...tl) : null, tmax: tl.length ? Math.max(...tl) : null };
+  }
+  const stakeOn = d => { const s = PD()?.stake; if (!Array.isArray(s)) return null; const x = s.find(q => q.d === d); return x && nn(x.depth) ? x.depth : null; };
+  const stakeLast = () => { const s = PD()?.stake; return Array.isArray(s) ? [...s].reverse().find(q => nn(q.depth)) || null : null; };
+  const stakeChg = (d1, d2) => { const a = stakeOn(d1), b = stakeOn(d2); return a != null && b != null ? b - a : null; };
+
+  // ---- words
+  const cap = s => s ? s[0].toUpperCase() + s.slice(1) : s;
+  const snowRng = (lo, mid, hi) => { const a = Math.round(Math.min(lo, mid)), b = Math.round(Math.max(hi, mid)); if (b < 1) return mid >= .3 ? 'under 1″' : 'a trace'; return a >= b ? b + '″' : `${a}–${b}″`; };
+  // coordinator v5: use the engine's summit snow for these hours when it is available, so the strip, the day view and the
+  // ski score all tell the same story (the engine also knows about warm air aloft and checks against the stake)
+  // qa5: engine summit snow for these hours, split into confirmed (checked against the stake, or before the latest reading) and unconfirmed (full estimate)
+  const engSnow = m => { try { const E = window.APP?.E; if (!E) return null; let c = 0, u = 0, n = 0; for (let i = 0; i <= E.i0; i++) { const t = E.time[i]; if (t > m.a && t <= Math.min(m.b, nowS())) { const x = E.at(i, 1202); if (x.src === 'measured') { if (x.unconf) u += x.snowEst ?? x.snow; else c += x.snow; n++; } } } return n ? { c, u } : null; } catch (e) { return null; } };
+  const stakeRd = () => { const s = PD()?.stake; return Array.isArray(s) ? s.filter(q => q && nn(q.depth) && /^\d{4}-\d\d-\d\d$/.test(q.d)).map(q => ({ ...q, ts: lt(q.d, 16) })).sort((x, y) => x.ts - y.ts) : []; };
+  // qa5 fix 5: the stake change whose 4 pm-to-4 pm span (two readings at most 96 h apart) covers [a, b], or null
+  const stakeCover = (a, b) => { const r = stakeRd(); for (let k = 1; k < r.length; k++) { const A = r[k - 1], B = r[k]; if (B.ts - A.ts <= 96 * 3600 && A.ts <= a && b <= B.ts) return { chg: B.depth - A.depth, from: A.d, to: B.d }; } return null; };
+  // qa5: one snow figure for strip, day view and comparison: the stake change when it covers the hours (0 included), else the engine's estimate
+  function snowFig(m, sc) {
+    if (sc) { const v = sc.chg; return { kind: 'stake', v, lo: Math.max(v, 0), hi: Math.max(v, 0) }; }
+    const e = engSnow(m); if (e) return e.u >= .05 ? { kind: 'unconf', lo: e.c, hi: e.c + e.u } : { kind: 'est', lo: e.c, hi: e.c };
+    const w = m.snowW * SNOW_RATIO; return { kind: 'est', lo: w, hi: w };
+  }
+  const rng = F => `${r0(F.lo)}–${r0(F.hi)}″`;
+  function verdict(m, sc, short) {
+    if (!m || !m.n) return 'No measurements yet.';
+    const covered = m.nq / m.n, o = [];
+    if (covered < .5 && m.water < .02) o.push(m.nq ? 'Precipitation data patchy' : 'No precipitation data');
+    else if (m.water < .02) {
+      const t = m.top, T0 = m.T.top[0]?.t, T1 = m.T.top.at(-1)?.t; o.push(!t ? 'Dry' : T0 != null && T0 > 32 && T1 <= 24 ? (short ? 'Dry, then a hard freeze' : `Dry, falling from ${deg(T0)} to a hard freeze`) : T0 != null && T0 < 30 && T1 > 34 ? 'Dry, thawing' : t.lo > 32 ? 'Dry and mild' : t.hi < 12 ? 'Dry and bitter cold' : t.hi < 22 ? 'Dry and cold' : 'Dry');
+    } else {
+      const w = [...new Set(m.seg.map(s => s.t === 'x' ? 'precipitation' : TW[s.t]))].slice(0, 2);
+      let p = cap(w.length ? w.join(', then ') : 'light precipitation'); if (m.water >= .5 && /rain/.test(p)) p = 'Heavy ' + p.toLowerCase();
+      // what the temperature did after the last wet hour
+      const after = m.T.top.filter(q => q.h > (m.lastWet ?? 1e12)), lo = after.length ? Math.min(...after.map(q => q.t)) : null, wasWet = m.byT.rain + m.byT.mix + m.byT.ice >= .05;
+      if (lo != null && wasWet && lo <= 20) p += ', then a hard freeze'; else if (lo != null && wasWet && lo <= 31) p += ', then freezing';
+      o.push(p);
+    }
+    if (short) {} else if (m.gust >= 50) o[o.length - 1] += ', very windy'; else if (m.gust >= 40 && o[0].startsWith('Dry')) o[o.length - 1] += ', windy';
+    const F = snowFig(m, sc), s = F.kind === 'stake' && F.v >= 1 ? F.v : null; if (short && !(s && m.water < .02 && covered >= .5)) return o.join('. ') + '.';
+    if (s && m.water < .02 && covered >= .5) o.push(`${r0(s)}″ new snow on the stake, though radar saw almost none`); else if (s) o.push(`${r0(s)}″ new snow on the stake`); else if (F.kind === 'stake') o.push('No new snow on the stake (4 pm→4 pm)'); else if (F.kind === 'unconf' && F.hi >= 1) o.push(`${rng(F)} new snow up top, unconfirmed until the 4 pm stake`); else if (F.hi >= 1) o.push(`About ${r0(F.hi)}″ new snow`); else if (m.water >= .02 || covered >= .5) o.push('No new snow');
+    return o.join('. ') + '.';
+  }
+  function amountHTML(m, sc) {
+    if (!m || !m.n) return '<span class="hs-gap">–</span>';
+    const F = snowFig(m, sc), rainW = m.byT.rain + m.byT.ice + m.byT.mix * .5, fromStake = F.kind === 'stake';
+    if (!m.nq && !fromStake) return '<span class="hs-gap">No data</span>';
+    const sn = fromStake && F.v >= 1 ? `<span class="b">${r0(F.v)}″ snow</span><small> on the stake</small>` : F.kind === 'unconf' && F.hi >= 1 ? `<span class="b" style="white-space:nowrap">${rng(F)} snow</span><small> up top, unconfirmed (stake at 4 pm)</small>` : !fromStake && F.hi >= 1 ? `<span class="b">~${r0(F.hi)}″ snow</span><small> up top, est.</small>` : null;
+    if (sn) return rainW >= .25 && !fromStake ? `<span class="r" style="color:var(--rain)">${wet(rainW)} rain</span><small>, then</small> ${sn}` : sn + (rainW >= .05 ? ` <small class="r" style="color:var(--rain)">+ ${wet(rainW)} rain</small>` : '');
+    if (rainW >= .02) return `<span class="${m.byT.ice > m.byT.rain ? 'i' : 'r'}">${wet(rainW)} ${m.byT.ice > m.byT.rain ? 'ice' : 'rain'}</span>`;
+    if (m.water >= .02) return `<span>${wet(m.water)} <small>water</small></span>`;
+    if (m.nq / m.n < .5) return '<span class="hs-gap">No data</span>';
+    return '<span>Dry</span>';
+  }
+  // forecast-vs-measured sentence for one stretch
+  function compare(a, b, label, sc) {
+    const f = forecastOf(a, b), m = measured(a, b), cov = m.n ? m.nq / m.n : 0;
+    if (!f) return { f, m, html: `<p>No saved forecast for this stretch yet.</p>`, tag: null };
+    const fSnow = f.s, fRain = Math.max(0, f.p - f.s / 10), warm = f.tmax != null && f.tmax > 33;
+    let fTxt; if (fSnow >= .5) fTxt = `${snowRng(f.lo, fSnow, f.hi)} of snow${fRain >= .1 && warm ? ` plus ${wet(fRain)} of rain` : ''}`; else if (f.p >= .05) fTxt = `${wet(f.p)} of ${warm ? 'rain' : 'rain or mixed precipitation'}`; else if (f.p >= .01) fTxt = 'a little light precipitation'; else fTxt = 'nothing falling';
+    const F = snowFig(m, sc), mSnow = F.hi, mLo = F.lo, mRain = m.byT.rain + m.byT.ice + m.byT.mix * .5;
+    let mTxt; if (cov < .5 && m.water < .02 && F.kind !== 'stake') mTxt = 'not enough measurements to say'; else if (F.kind === 'stake' && F.v >= 1) mTxt = `${r0(F.v)}″ of snow on the stake (4 pm→4 pm)${mRain >= .05 ? ` and ${wet(mRain)} of rain` : ''}`; else if (F.kind === 'unconf' && F.hi >= 1) mTxt = `${rng(F)} of snow up top, unconfirmed until the 4 pm stake${mRain >= .05 ? `, and ${wet(mRain)} of rain or ice` : ''}`; else if (mSnow >= 1) mTxt = `about ${r0(mSnow)}″ of snow${mRain >= .05 ? ` and ${wet(mRain)} of rain` : ''}`; else if (mRain >= .02) mTxt = `${wet(mRain)} of ${m.byT.ice > m.byT.rain ? 'freezing rain or sleet' : 'rain'}${mSnow >= .3 ? ', a little snow' : ''}`; else if (m.water >= .02) mTxt = `${wet(m.water)} of water, type unknown`; else mTxt = 'none';
+    // why
+    const why = [], tops = m.T.top; let tag = null;
+    const firstCold = tops.find(q => q.t <= 32), lastWarm = [...tops].reverse().find(q => q.t > 32);
+    if (fSnow >= 1 && mSnow < Math.max(.5, fSnow * .4)) {
+      tag = mRain >= .05 ? ['bad', 'Rain, not snow'] : ['bad', 'Snow didn\'t happen'];
+      if (m.top && m.top.lo > 32) why.push(`The summit never got below freezing (${deg(m.top.lo)} to ${deg(m.top.hi)}).`);
+      else if (firstCold && lastWarm && tops[0].t > 32) { const cold = tops.find(q => q.t <= 32 && tops.filter(z => z.h > q.h).every(z => z.t <= 33)) || firstCold; why.push(`It stayed above freezing at the summit until ${hl(cold.h * 3600)}.`); }
+      const lw = measured(a - 12 * 3600, b).lastWet; if (m.water < .05 && lw && firstCold && lw < firstCold.h) why.push(`The last measured precipitation was around ${hl(lw * 3600)}, so the cold air arrived after the moisture had gone.`);
+      else if (m.water < .02) why.push('Little or nothing fell: the storm tracked away or dried up.');
+    } else if (mLo >= 1 && mLo > fSnow * 1.6 + 1) tag = ['more', 'More snow than forecast'];
+    else if (fSnow < 1 && f.p >= .1 && m.water < .03 && cov >= .5) tag = ['ok', 'Stayed drier'];
+    else if (fSnow < 1 && mRain >= .1 && f.p < .05) tag = ['bad', 'Rain not forecast'];
+    else if (cov >= .5 || mSnow >= 1) tag = ['ok', 'About right'];
+    if (f.tmax != null && m.top && Math.abs(f.tmax - m.top.hi) >= 6) why.push(`Forecast summit high ${deg(f.tmax)}, measured ${deg(m.top.hi)}.`);
+    return { f, m, tag, html: `<p><span class="hs-meas fc">Forecast</span> said ${fTxt} ${label}.</p><p><span class="hs-meas">Measured</span> ${mTxt}${cov < .9 && cov >= .5 ? ` <span class="dim">(radar for ${m.nq} of ${m.n} hours)</span>` : ''}.</p>${why.length ? `<p class="hs-why">${why.join(' ')}</p>` : ''}` };
+  }
+
+  // ---- the past days we show
+  function periods() {
+    const n = nowS(), td = dayOf(n), yd = addDay(td, -1), o = [], h = hourAt(n);
+    if (n >= lt(td, 7) + 2 * 3600) o.push({ k: 'today', d: td, a: lt(td, 7), b: Math.floor(n / 3600) * 3600, name: 'Today so far', sub: '7 am–' + hl(Math.floor(n / 3600) * 3600) });
+    if (n >= lt(td, 7)) { o.push({ k: 'night', d: yd, a: lt(yd, 19), b: lt(td, 7), name: 'Last night', sub: '7 pm–7 am', hot: true }); o.push({ k: 'day', d: yd, a: lt(yd, 7), b: lt(yd, 19), name: 'Yesterday', sub: '7 am–7 pm' }); }
+    else { o.push({ k: 'night', d: yd, a: lt(yd, 19), b: Math.floor(n / 3600) * 3600, name: 'Tonight so far', sub: 'since 7 pm', chg: null, hot: true }); o.push({ k: 'day', d: yd, a: lt(yd, 7), b: lt(yd, 19), name: 'Yesterday', sub: '7 am–7 pm' }); }
+    for (const k of [2, 3]) { const d = addDay(td, -k); o.push({ k: 'full', d, a: lt(d, 7), b: lt(addDay(d, 1), 7), name: wd(d), sub: md(d) + ' + night' }); }
+    for (const p of o) p.sc = stakeCover(p.a, p.b); void h; return o;
+  }
+  const pastDays = () => { const td = dayOf(nowS()); return [3, 2, 1, 0].map(k => addDay(td, -k)).filter(d => d !== td || nowS() >= lt(td, 7) + 2 * 3600); };
+
+  // ---- home strip
+  let home = null, strip = null, obs = null;
+  function miss(p) {
+    try { const c = compare(p.a, p.b, '', p.sc); if (!c.f || !c.tag || c.tag[0] === 'ok') return ''; const f = c.f; const ft = f.s >= .5 ? snowRng(f.lo, f.s, f.hi) + ' snow' : f.p >= .05 ? wet(f.p) + ' rain' : 'dry';
+      return `<span class="hs-miss">Forecast had ${ft} ✗</span>`; } catch { return ''; }
+  }
+  function stripHTML() {
+    const pd = PD();
+    if (!pd) return `<div class="hs-hd"><h2>Past 3 days, measured</h2></div><div class="hs-msg">Loading the last 3 days of measurements…</div>`;
+    const ps = periods(), st = stakeLast(), d3 = addDay(dayOf(nowS()), -3), c3 = st ? (() => { const a = stakeOn(d3) ?? stakeOn(addDay(d3, 1)); return a != null ? st.depth - a : null; })() : null;
+    const stk = st ? `<span class="hs-stk" aria-label="Summit stake ${r0(st.depth)} inches${c3 != null ? `, ${c3 >= 0 ? 'up' : 'down'} ${r0(Math.abs(c3))} in 3 days` : ''}">Stake <b>${r0(st.depth)}″</b>${X('hsStake')}</span>` : '';
+    const sg = v => v == null ? '' : Math.round(v) === 0 ? '±0″' : (v > 0 ? '+' : '−') + r0(Math.abs(v)) + '″';
+    const cards = ps.map(p => { const m = measured(p.a, p.b), t = m.top, sc = p.sc, sub = p.k === 'full' ? md(p.d) : p.k === 'today' ? 'since 7 am' : '';
+      const aria = `${p.name}: ${verdict(m, sc)} Open hour by hour.`, x = [nn(m.gust) ? `gust ${r0(m.gust)}` : '', sc ? `stake ${sg(sc.chg)} 4 pm→4 pm` : ''].filter(Boolean).join(' · ');
+      return `<a class="hs-card${p.hot ? ' hs-hot' : ''}" href="#past-${p.d}" data-d="${p.d}" data-k="${p.k}" aria-label="${A().esc(aria)}"><span class="hs-l"><b>${p.name}</b>${sub ? `<span>${sub}</span>` : ''}</span><span class="hs-at"><span class="hs-amt">${amountHTML(m, sc)}</span><span class="hs-t">${t ? `<b>${deg(t.hi)}</b>/${deg(t.lo)}` : 'no temp'}</span></span>${x ? `<span class="hs-x">${x}</span>` : ''}${miss(p)}<span class="hs-v">${verdict(m, sc, true)}</span></a>`; }).join('');
+    return `<div class="hs-hd"><h2>Past 3 days <span class="hs-meas" style="margin-left:8px">Measured</span>${X('hsMeasured')}</h2>${stk}</div>${asOf(pd)}<nav class="hs-row" aria-label="The last 3 days, measured">${cards}</nav>`;
+  }
+  // qa5 fix 6: say how old the measurements are, so saved data never passes for live
+  function asOf(pd) { const t = pd?.fetchedAt; if (!t) return ''; const min = (Date.now() - t) / 6e4, saved = (pd.notes || []).some(x => /saved/i.test(x)); return min > 30 || saved ? `<p class="hs-asof">Measurements as of ${A().fHM(t / 1000)}${min > 90 ? `, ${Math.round(min / 60)} h ago` : ''}${saved ? ' (saved copy; some sources did not load)' : ''}</p>` : `<p class="hs-asof">Measured as of ${A().fHM(t / 1000)}</p>`; }
+  function place() {
+    if (!home || !strip) return; const list = home.querySelector('.dy-list');
+    if (list) { if (strip.nextElementSibling !== list || strip.parentNode !== list.parentNode) list.parentNode.insertBefore(strip, list); }
+    else if (strip.parentNode !== home) home.prepend(strip);
+  }
+  function renderHome() { if (!strip) return; try { strip.innerHTML = stripHTML(); } catch (e) { console.error('[mansfield] history strip', e); strip.innerHTML = '<div class="hs-msg">The last 3 days could not be shown. It will try again with the next update.</div>'; } place(); }
+  function mountHome(el) {
+    home = el; css(); help();
+    if (!strip) { strip = document.createElement('section'); strip.className = 'hs'; strip.setAttribute('aria-label', 'What actually happened, last 3 days'); }
+    strip.addEventListener('click', e => { const a = e.target.closest('a[href^="#past-"]'); if (a && !e.metaKey && !e.ctrlKey) { e.preventDefault(); openPast(a.dataset.d, a.dataset.k); } });
+    obs = new MutationObserver(() => { if (!strip.isConnected || strip.parentNode !== home.querySelector('.dy-list')?.parentNode) place(); });
+    obs.observe(home, { childList: true, subtree: true });
+    mountSheet(); renderHome();
+    let seen = []; setInterval(() => { const pd = PD(), sig = [pd, pd?.fetchedAt, prev.at, dayOf(nowS()) + hourAt(nowS()), window.APP?.E]; if (sig.some((v, i) => v !== seen[i])) { seen = sig; render(); } prevTick(); }, 1000);
+    prevTick();
+  }
+
+  // ---- sheet
+  let sheet = null, open = null, focusK = null, pushed = false, homeY = 0, back = null;
+  function mountSheet() {
+    if (sheet) return; sheet = document.createElement('div'); sheet.className = 'dy-sheet hs-sh'; sheet.hidden = true; sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-modal', 'true'); sheet.setAttribute('aria-labelledby', 'hs-t'); document.body.appendChild(sheet);
+    sheet.addEventListener('click', e => { const b = e.target.closest('button[data-a]'); if (!b) return; const a = b.dataset.a; if (a === 'close') close(); else if (a === 'prev') step(-1); else if (a === 'next') step(1); });
+    sheet.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); close(); } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1); } else if (e.key === 'Tab') { const f = [...sheet.querySelectorAll('button:not([disabled]),a[href]')].filter(n => n.offsetParent); if (!f.length) return; const a = f[0], b = f[f.length - 1]; if (e.shiftKey && document.activeElement === a) { e.preventDefault(); b.focus(); } else if (!e.shiftKey && document.activeElement === b) { e.preventDefault(); a.focus(); } } });
+    sheet.addEventListener('pointermove', e => { const s = e.target.closest('.hs-ch svg'); if (s) readout(s, e); });
+    sheet.addEventListener('pointerdown', e => { const s = e.target.closest('.hs-ch svg'); if (s) readout(s, e); });
+    let sx = null, sy = 0, st = 0;
+    sheet.addEventListener('touchstart', e => { const t = e.touches[0]; sx = e.touches.length === 1 && !e.target.closest('.hs-ch') ? t.clientX : null; sy = t.clientY; st = Date.now(); }, { passive: true });
+    sheet.addEventListener('touchend', e => { if (sx == null) return; const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy; sx = null; if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy) && Date.now() - st < 700) step(dx < 0 ? 1 : -1); }, { passive: true });
+    addEventListener('hashchange', onHash);
+    if (hashPast()) show(hashPast());
+  }
+  const hashPast = () => { const m = location.hash.match(/^#past-(\d{4}-\d\d-\d\d)$/); return m ? m[1] : null; };
+  function onHash() { const d = hashPast(); if (d) show(d); else hide(); }
+  function show(d) {
+    if (!sheet) return; const was = !!open; open = d;
+    if (!was) { homeY = scrollY; back = document.activeElement; sheet.classList.add('dy-in'); setTimeout(() => sheet?.classList.remove('dy-in'), 300); }
+    sheet.hidden = false; document.documentElement.style.overflow = 'hidden'; renderPastDay(sheet, d); sheet.scrollTop = 0;
+    requestAnimationFrame(() => { if (false) { const n = sheet.querySelector('#hs-night'); if (n) sheet.scrollTop = Math.max(0, n.getBoundingClientRect().top - sheet.getBoundingClientRect().top + sheet.scrollTop - 120); } focusK = null; sheet.querySelector('#hs-t')?.focus({ preventScroll: true }); });
+  }
+  function hide() {
+    if (!open) return; const d = open; open = null; pushed = false; sheet.hidden = true; sheet.innerHTML = ''; document.documentElement.style.overflow = '';
+    requestAnimationFrame(() => { scrollTo(0, homeY); const a = strip?.querySelector(`.hs-card[data-d="${d}"]`) || back; try { a?.focus({ preventScroll: true }); } catch {} });
+  }
+  function close() { if (!open) return; if (pushed) { pushed = false; history.back(); } else { try { history.replaceState(null, '', '#forecast'); } catch {} hide(); } }
+  function step(k) { const L = pastDays(), i = L.indexOf(open) + k; if (i < 0 || i >= L.length) return; open = L[i]; try { history.replaceState(history.state, '', '#past-' + open); } catch {} renderPastDay(sheet, open); sheet.scrollTop = 0; }
+  function openPast(d, k) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(d)) return; focusK = k || null; mountSheet();
+    if (open) { open = d; try { history.replaceState(history.state, '', '#past-' + d); } catch {} renderPastDay(sheet, d); sheet.scrollTop = 0; return; }
+    homeY = scrollY; pushed = true; location.hash = 'past-' + d;
+  }
+
+  // ---- past-day view (el is the sheet, or any container for testing)
+  function renderPastDay(el, d) {
+    if (!el) return; const td = dayOf(nowS()), L = pastDays(), k = L.indexOf(d), yd = addDay(td, -1);
+    const title = d === td ? 'Today so far' : d === yd ? 'Yesterday' : wdl(d);
+    const bar = `<div class="dy-bar"><button data-a="close" aria-label="Back to the 10-day forecast">${IC.l}<span>10 days</span></button><div class="dy-ttl"><b id="hs-t" tabindex="-1">${title}</b><span>${md(d)} · measured</span></div><div class="dy-nav"><button data-a="prev" aria-label="Earlier day" ${k > 0 ? '' : 'disabled'}>${IC.l}</button><button data-a="next" aria-label="Later day" ${k >= 0 && k < L.length - 1 ? '' : 'disabled'}>${IC.r}</button></div></div>`;
+    let body; try { body = pastBody(d, td); } catch (e) { console.error('[mansfield] history day', e); body = '<div class="dy-msg">This day could not be shown. Try again after the next update.</div>'; }
+    const y = el.scrollTop; el.innerHTML = bar + `<div class="dy-body">${body}</div>`; el.scrollTop = y;
+  }
+  function pastBody(d, td) {
+    const pd = PD(); if (!pd) return '<div class="dy-msg">Loading measurements from the mountain…</div>';
+    const n = nowS(), a = lt(d, 7), mid = lt(d, 19), b = Math.min(lt(addDay(d, 1), 7), Math.floor(n / 3600) * 3600);
+    if (b <= a) return '<div class="dy-msg">Nothing measured for this day yet.</div>';
+    const sc = stakeCover(a, b), m = measured(a, b), md0 = measured(a, Math.min(mid, b)), mn = b > mid ? measured(mid, b) : null, F = snowFig(m, sc), chg = stakeChg(d, addDay(d, 1));
+    const t = m.top, rainW = m.byT.rain + m.byT.ice + m.byT.mix * .5;
+    const s0 = stakeOn(d), s1 = stakeOn(addDay(d, 1));
+    const facts = [
+      ['New snow', F.kind === 'stake' ? (F.v >= 1 ? `<span class="b">${r0(F.v)}″</span><small>stake rise, 4 pm→4 pm</small>` : `0″<small>stake ${F.v >= 0 ? '+' : '−'}${r0(Math.abs(F.v))}″, 4 pm→4 pm</small>`) : F.kind === 'unconf' && F.hi >= 1 ? `<span class="b">${rng(F)}</span><small>up top, unconfirmed (stake at 4 pm)</small>` : !m.nq ? '<span class="hs-gap">–</span><small>no data</small>' : F.hi >= 1 ? `<span class="b">~${r0(F.hi)}″</span><small>estimate from water</small>` : `0″<small>from radar water</small>`],
+      ['Rain / water', m.nq ? `<span class="${rainW >= .02 ? 'r' : ''}">${rainW >= .02 ? wet(rainW) + ' rain' : wet(m.water)}</span><small>${rainW >= .02 ? `${wet(m.water)} water in all` : 'water, all types'}${m.nq < m.n ? `, ${m.nq} of ${m.n} h` : ''}</small>` : '<span class="hs-gap">–</span><small>no radar data</small>'],
+      ['Summit high / low', t ? `${deg(t.hi)} / ${deg(t.lo)}<small>3,944 ft</small>` : '<span class="hs-gap">–</span><small>no readings</small>'],
+      ['Top gust', nn(m.gust) ? `${r0(m.gust)} mph<small>summit</small>` : '<span class="hs-gap">–</span><small>no readings</small>']
+    ];
+    const sum = `<div class="dy-card hs-sum"><h2>${verdict(m, sc)}</h2><p class="dy-sub">${d === td ? `7 am to ${hl(b)}` : `7 am ${md(d)} to 7 am ${md(addDay(d, 1))}`}. Every number here was measured. ${X('hsMeasured')}</p>
+      <dl class="hs-facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
+      ${s0 != null || s1 != null ? `<p class="dy-sub" style="margin-top:10px">Summit stake: ${s0 != null ? `${r0(s0)}″ on ${md(d)}` : ''}${s0 != null && s1 != null ? ', ' : ''}${s1 != null ? `${r0(s1)}″ on ${md(addDay(d, 1))}` : ''}${chg != null ? ` (4 pm→4 pm ${chg >= 0 ? '+' : '−'}${r0(Math.abs(chg))}″)` : ''}, read at about 4 pm. ${X('hsStake')}</p>` : ''}${(pd.notes || []).length ? `<ul class="hs-notes">${pd.notes.map(x => `<li>${A().esc(x)}</li>`).join('')}</ul>` : ''}</div>`;
+    // forecast vs measured
+    const cd = compare(a, Math.min(mid, b), d === td ? 'for today' : 'during the day', stakeCover(a, Math.min(mid, b))), cn = mn ? compare(mid, b, 'overnight', stakeCover(mid, b)) : null;
+    const blk = (c, h) => `<div><h4>${h} ${c.tag ? `<span class="hs-tag ${c.tag[0]}">${c.tag[1]}</span>` : ''}</h4>${c.html}</div>`;
+    const vs = `<h3 class="dy-h3">Forecast vs what happened ${X('hsFcCheck')}</h3><div class="dy-card np hs-vs">${blk(cd, d === td ? 'Today, 7 am on' : 'Day, 7 am to 7 pm')}${cn ? blk(cn, 'Night, 7 pm to 7 am') : ''}</div>
+      <p class="hs-cap">The forecast is what the models said about one day ahead${prev.at ? `; checked ${A().fHM(prev.at / 1000)}` : ''}. Measured precipitation is from radar, corrected with gauges. ${X('hsRadar')}</p>`;
+    return `<div class="dy-top2"><div>${sum}</div><div>${vs}</div></div>
+      <h3 class="dy-h3">Last 72 hours, measured</h3>${chart(d)}
+      <h3 class="dy-h3">Hour by hour <span class="hs-meas">Measured</span></h3>${table(d, a, b, mid)}`;
+  }
+
+  // ---- 72-hour chart: three stacked panels on one time axis (temperature, precipitation, gusts)
+  let CH = null;
+  function chart(d) {
+    const hs = H(), n = nowS(), hEnd = Math.floor(n / 3600), h0 = hEnd - 72, W = Math.round(Math.max(300, Math.min(1046, ((sheet && sheet.clientWidth) || innerWidth || 390) - 34)));
+    const L = 40, R = W < 500 ? 62 : 70, x = h => L + (W - L - R) * (h - h0) / 72, cw = (W - L - R) / 72;
+    const T1 = 14, H1 = W < 500 ? 150 : 180, T2 = T1 + H1 + 30, H2 = 70, T3 = T2 + H2 + 30, H3 = 56, HT = T3 + H3 + 28;
+    const S = [['top', 'Summit', '#6a3fb5', ''], ['mid', 'Mid', '#0b76b8', '7 4'], ['base', 'Base', '#c06a00', '2 4']];
+    const tv = []; for (let h = h0; h <= hEnd; h++) for (const [k] of S) { const v = hs[h]?.[k]?.t; if (nn(v)) tv.push(v); }
+    if (!tv.length) return '<div class="dy-msg">No measured temperatures in the last 72 hours.</div>';
+    const lo = Math.floor(Math.min(28, ...tv) / 10) * 10, hi = Math.ceil(Math.max(36, ...tv) / 10) * 10, yT = v => T1 + H1 * (1 - (v - lo) / (hi - lo));
+    let o = '';
+    // the viewed day, then night shading
+    const da = lt(d, 7) / 3600, db = lt(addDay(d, 1), 7) / 3600;
+    for (let h = h0; h < hEnd; h++) { const s = h * 3600, hr = hourAt(s); if (hr >= 19 || hr < 7) for (const [tt, hh2] of [[T1, H1], [T2, H2], [T3, H3]]) o += `<rect x="${x(h).toFixed(1)}" y="${tt}" width="${(cw + .4).toFixed(1)}" height="${hh2}" fill="#f1f2f5"/>`; }
+    if (db > h0 && da < hEnd) { const xa = x(Math.max(h0, da)), xb = x(Math.min(hEnd, db)); for (const [tt, hh2] of [[T1, H1], [T2, H2], [T3, H3]]) o += `<rect x="${xa.toFixed(1)}" y="${tt}" width="${(xb - xa).toFixed(1)}" height="${hh2}" fill="#0b76b8" fill-opacity=".07"/>`; o += `<rect x="${xa.toFixed(1)}" y="${T1 - 4}" width="${(xb - xa).toFixed(1)}" height="3" rx="1.5" fill="#1584c7"/>`; }
+    // midnight lines + day names
+    for (let h = h0 + 1; h <= hEnd; h++) { const s = h * 3600; if (hourAt(s) !== 0) continue; o += `<line x1="${x(h)}" x2="${x(h)}" y1="${T1}" y2="${T3 + H3}" stroke="#c9ccd2"/>`; const mdx = Math.min(x(Math.min(hEnd, h + 12)), W - R - 14); if (x(h + 12) <= W - R + 4) o += `<text x="${x(h + 12).toFixed(1)}" y="${HT - 6}" text-anchor="middle" class="k">${wd(dayOf(s))}</text>`; void mdx; }
+    { const fh = h0 + 1, s = fh * 3600; const nm = (24 - hourAt(s)) % 24; if (nm >= 9) o += `<text x="${x(fh + nm / 2).toFixed(1)}" y="${HT - 6}" text-anchor="middle" class="k">${wd(dayOf(s))}</text>`; }
+    // temperature grid + 32 line
+    for (let v = lo; v <= hi; v += 10) o += `<line x1="${L}" x2="${W - R}" y1="${yT(v)}" y2="${yT(v)}" stroke="#e3e4e8"/><text x="${L - 6}" y="${yT(v) + 5}" text-anchor="end">${v}°</text>`;
+    o += `<line x1="${L}" x2="${W - R}" y1="${yT(32)}" y2="${yT(32)}" stroke="#c8283c" stroke-width="1.5" stroke-dasharray="5 4"/><text x="${W - R + 6}" y="${yT(32) + 5}" style="fill:#c8283c">32°</text>`;
+    const ends = [];
+    for (const [k, nm, c, da2] of S) {
+      let p = '', pen = false, last = null;
+      for (let h = h0; h <= hEnd; h++) { const v = hs[h]?.[k]?.t; if (!nn(v)) { pen = false; continue; } p += `${pen ? 'L' : 'M'}${x(h).toFixed(1)} ${yT(v).toFixed(1)}`; pen = true; last = [h, v]; }
+      if (p) { o += `<path d="${p}" fill="none" stroke="${c}" stroke-width="${k === 'top' ? 2.5 : 2}" stroke-linejoin="round" stroke-linecap="round"${da2 ? ` stroke-dasharray="${da2}"` : ''}/>`; if (last) ends.push({ nm, c, y: yT(last[1]), x: x(last[0]) }); }
+    }
+    ends.sort((p, q) => p.y - q.y); for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 16) ends[i].y = ends[i - 1].y + 16;
+    for (const e of ends) o += `<circle cx="${e.x}" cy="${e.y}" r="0" /><text x="${W - R + 6}" y="${(e.y + 5).toFixed(1)}" class="k" style="fill:var(--ink)">${e.nm}</text>`;
+    o += `<text x="${L}" y="${T1 - 0}" dy="-6" class="k" style="fill:var(--ink)"></text>`;
+    // precipitation
+    let pmax = .1; for (let h = h0 + 1; h <= hEnd; h++) { const q = hs[h]?.qpe; if (nn(q)) pmax = Math.max(pmax, q); }
+    pmax = Math.ceil(pmax * 20) / 20; const yP = v => T2 + H2 * (1 - v / pmax);
+    o += `<text x="${L}" y="${T2 - 8}" class="k" style="fill:var(--ink)">Precipitation, inches of water per hour</text><line x1="${L}" x2="${W - R}" y1="${T2 + H2}" y2="${T2 + H2}" stroke="#9aa0aa"/><line x1="${L}" x2="${W - R}" y1="${T2}" y2="${T2}" stroke="#e3e4e8"/><text x="${L - 6}" y="${T2 + 5}" text-anchor="end">${pmax.toFixed(2).replace(/^0/, '')}</text><text x="${L - 6}" y="${T2 + H2 + 4}" text-anchor="end">0</text>`;
+    let gapA = null; const gaps = [];
+    for (let h = h0 + 1; h <= hEnd + 1; h++) { const q = h <= hEnd ? hs[h]?.qpe : 0; if (h <= hEnd && !nn(q)) { gapA ??= h; continue; } if (gapA != null) { gaps.push([gapA, h - 1]); gapA = null; } if (h > hEnd || q < .003) continue; const xx = x(h - 1) + .6, yy = yP(q); o += `<rect x="${xx.toFixed(1)}" y="${yy.toFixed(1)}" width="${Math.max(1, cw - 1.2).toFixed(1)}" height="${(T2 + H2 - yy).toFixed(1)}" fill="${TC[hs[h].type] || TC.x}"/>`; }
+    for (const [g1, g2] of gaps) { const xa = x(g1 - 1), xb = x(g2); o += `<rect x="${xa.toFixed(1)}" y="${T2}" width="${(xb - xa).toFixed(1)}" height="${H2}" fill="url(#hs-hatch)"/>`; if (xb - xa > 46) o += `<text x="${((xa + xb) / 2).toFixed(1)}" y="${T2 + H2 / 2 + 5}" text-anchor="middle" style="fill:#80858f">no data</text>`; }
+    // gusts
+    let gm = 40; for (let h = h0; h <= hEnd; h++) { const g = hs[h]?.top?.gust; if (nn(g)) gm = Math.max(gm, g); } gm = Math.ceil(gm / 20) * 20; const yG = v => T3 + H3 * (1 - v / gm);
+    o += `<text x="${L}" y="${T3 - 8}" class="k" style="fill:var(--ink)">Summit gusts, mph</text><line x1="${L}" x2="${W - R}" y1="${T3 + H3}" y2="${T3 + H3}" stroke="#9aa0aa"/><line x1="${L}" x2="${W - R}" y1="${T3}" y2="${T3}" stroke="#e3e4e8"/><text x="${L - 6}" y="${T3 + 5}" text-anchor="end">${gm}</text><text x="${L - 6}" y="${T3 + H3 + 4}" text-anchor="end">0</text>`;
+    { let p = '', pen = false, mx = null; for (let h = h0; h <= hEnd; h++) { const g = hs[h]?.top?.gust; if (!nn(g)) { pen = false; continue; } p += `${pen ? 'L' : 'M'}${x(h).toFixed(1)} ${yG(g).toFixed(1)}`; pen = true; if (!mx || g > mx[1]) mx = [h, g]; } if (p) o += `<path d="${p}" fill="none" stroke="#3b4049" stroke-width="2" stroke-linejoin="round"/>`; if (mx) o += `<circle cx="${x(mx[0])}" cy="${yG(mx[1])}" r="4" fill="#3b4049" stroke="#fff" stroke-width="2"/><text x="${Math.min(W - R - 4, Math.max(L + 30, x(mx[0])))}" y="${yG(mx[1]) - 8}" text-anchor="middle" class="k" style="fill:var(--ink)">${r0(mx[1])}</text>`; }
+    o += `<line class="hs-x" x1="0" x2="0" y1="${T1}" y2="${T3 + H3}" stroke="#16181c" stroke-width="1" visibility="hidden"/>`;
+    CH = { h0, hEnd, L, R, W };
+    const say = `Measured temperature at the summit, mid and base with the 32 degree line, hourly precipitation coloured by type, and summit gusts, over the last 72 hours.`;
+    return `<div class="dy-card np hs-ch"><svg viewBox="0 0 ${W} ${HT}" role="img" aria-label="${say}" data-h0="${h0}" data-he="${hEnd}" data-l="${L}" data-r="${R}" data-w="${W}"><defs><pattern id="hs-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#f6f6f8"/><line x1="0" y1="0" x2="0" y2="6" stroke="#d3d6db" stroke-width="2"/></pattern></defs>${o}</svg>
+      <div class="hs-read" aria-live="polite">Touch the chart to read any hour.</div>
+      <div class="hs-key"><span><s style="border-color:#6a3fb5"></s>Summit 3,944 ft</span><span><s style="border-color:#0b76b8;border-top-style:dashed"></s>Mid 2,236 ft</span><span><s style="border-color:#c06a00;border-top-style:dotted"></s>Base (valley)</span><span><i style="background:${TC.snow}"></i>Snow</span><span><i style="background:${TC.rain}"></i>Rain</span><span><i style="background:${TC.mix}"></i>Mix</span><span><i style="background:${TC.ice}"></i>Ice</span><span><i style="background:${TC.x}"></i>Type unknown</span><span><i style="background:url(#) #eceef1;border:1px dashed #b9bdc4"></i>No data</span><span><i style="background:#0b76b8;opacity:.25"></i>This day</span><span><i style="background:#f1f2f5;border:1px solid #d3d6db"></i>Night</span></div>
+      <p class="hs-cap" style="margin:0;padding:0 16px 12px">Breaks in a line, or a hatched patch, mean no reading came in for those hours, not zero. ${X('hsRadar')}</p></div>`;
+  }
+  function readout(svg, e) {
+    const r = svg.getBoundingClientRect(), W = +svg.dataset.w, L = +svg.dataset.l, R = +svg.dataset.r, h0 = +svg.dataset.h0, he = +svg.dataset.he;
+    const vx = (e.clientX - r.left) * W / r.width; if (vx < L - 10 || vx > W - R + 10) return;
+    const h = Math.max(h0 + 1, Math.min(he, Math.round(h0 + (vx - L) / (W - L - R) * 72)));
+    const xl = svg.querySelector('.hs-x'), xx = L + (W - L - R) * (h - h0) / 72; xl.setAttribute('x1', xx); xl.setAttribute('x2', xx); xl.setAttribute('visibility', 'visible');
+    const x = H()[h] || {}, ts = h * 3600, out = svg.parentNode.querySelector('.hs-read'), f = v => nn(v) ? deg(v) : '–';
+    const q = nn(x.qpe) ? (x.qpe < .005 ? 'no precipitation' : `<b class="${TCL[x.type] || ''}">${w2(x.qpe)}</b> ${x.type ? TW[x.type] : 'water'} in the hour before`) : 'precipitation: no data';
+    out.innerHTML = `<b>${wd(dayOf(ts))} ${hl(ts)}</b>: summit <b>${f(x.top?.t)}</b>, mid <b>${f(x.mid?.t)}</b>, base <b>${f(x.base?.t)}</b> · ${q} · gust <b>${nn(x.top?.gust) ? r0(x.top.gust) : '–'}</b>`;
+  }
+
+  // ---- hour-by-hour table
+  function table(d, a, b, mid) {
+    const hs = H(), gap = '<span class="hs-gap">–</span>'; let body = '';
+    const cell = v => nn(v) ? `<td class="${v <= 32 ? 'hs-c' : 'hs-w'}"><b>${deg(v)}</b></td>` : `<td>${gap}</td>`;
+    for (let s = a; s < b; s += 3600) {
+      const h = Math.round(s / 3600), now = hs[h] || {}, nx = hs[h + 1] || {}, f = prev.h[h + 1], hr = hourAt(s);
+      if (s === a) body += `<tr class="dy-sep"><th colspan="6" scope="rowgroup">Day <span>· 7 am to 7 pm</span></th></tr>`;
+      if (s === mid) body += `<tr class="dy-sep" id="hs-night"><th colspan="6" scope="rowgroup">Night <span>· 7 pm to 7 am</span></th></tr>`;
+      if (hr === 0 && s !== a) body += `<tr class="dy-sep sun"><th colspan="6">Midnight · ${wdl(dayOf(s))}</th></tr>`;
+      let pc; if (!nn(nx.qpe)) pc = gap; else if (nx.qpe < .005) pc = '<span class="dim">0</span>'; else pc = `<b class="${TCL[nx.type] || ''}">${w2(nx.qpe)}</b><small>${nx.type ? ({ snow: 'snow', rain: 'rain', mix: 'mix', ice: 'ice' })[nx.type] : 'type ?'}</small>`;
+      let fc = ''; if (f) { const ms = modelList(), ok = ms.filter(m => nn(f.pm[m.id])); if (ok.length) { const W = ok.reduce((t, m) => t + (m.pw || 1), 0), p = ok.reduce((t, m) => t + f.pm[m.id] * (m.pw || 1), 0) / W, sn = ok.reduce((t, m) => t + (f.sm[m.id] || 0) * (m.pw || 1), 0) / W; fc = `<span class="hs-fc">fc ${p < .005 ? '0' : sn >= .1 ? sn.toFixed(1).replace(/^0/, '') + '″sn' : w2(p)}</span>`; } }
+      const w = nx.top || {};
+      body += `<tr><th scope="row">${hh(s)}</th>${cell(now.top?.t)}${cell(now.mid?.t)}${cell(now.base?.t)}<td style="white-space:nowrap">${nn(w.wind) || nn(w.gust) ? `${nn(w.dir) ? C8(w.dir) + ' ' : ''}${nn(w.wind) ? r0(w.wind) : '–'}<small>g ${nn(w.gust) ? r0(w.gust) : '–'}</small>` : gap}</td><td>${pc}${fc}</td></tr>`;
+    }
+    return `<div class="dy-wrap hs-tbw"><table class="dy-tbl hs-tb" aria-label="Measured, hour by hour"><thead><tr><th scope="col" style="text-align:left;padding-left:12px">Hour</th><th scope="col">Summit<small>3,944</small></th><th scope="col">Mid<small>2,236</small></th><th scope="col">Base<small>valley</small></th><th scope="col">Wind<small>gust</small></th><th scope="col">Precip<small>inches</small></th></tr></thead><tbody>${body}</tbody></table></div>
+      <p class="hs-cap">Hours are labelled by when they start. Temperature is the reading at that time; wind and precipitation are for the hour after. Blue cells are at or below freezing, red above. <b>–</b> means no reading came in (not zero). Wind is the average with the top gust (g) under it, in mph. Purple "fc" is what the forecast from the day before said for that hour (sn = snow). ${X('hsMeasured')}</p>`;
+  }
+
+  function css() { if (document.getElementById('hs-css')) return; const s = document.createElement('style'); s.id = 'hs-css'; s.textContent = HISTORY_CSS; document.head.appendChild(s); }
+  function help() { try { const x = typeof Explain !== 'undefined' ? Explain : window.Explain; if (x?.add) for (const [k, v] of Object.entries(HELP)) if (!x.has(k)) x.add(k, v); } catch {} }
+  function render() { renderHome(); if (open && sheet) renderPastDay(sheet, open); }
+  return { mountHome, renderHome, openPast, renderPastDay, render, jobs, help: HELP, _t: { measured, forecastOf, verdict, compare, periods, get prev() { return prev; } } };
+})();
+if (typeof module !== 'undefined') module.exports = { History, HISTORY_CSS };
+
+</script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" defer></script>
 <script>
 {
@@ -2506,7 +3263,7 @@ function view(k, top) {
   if (top) scrollTo(0, 0); if (k === 'radar') Radar.show(); else Radar.stop(); if (k === 'report') { Extras.redraw(); Tabs2.renderReport(); } if (k === 'elevation') Tabs1.renderElevation(); if (k === 'longrange') odds(); if (k === 'forecast') Days.render();
 }
 $('tabs').onclick = e => { const b = e.target.closest('button'); if (b) { try { history.replaceState(null, '', '#' + b.dataset.k); } catch {} view(b.dataset.k, true); } };
-addEventListener('hashchange', () => { const h = location.hash.slice(1); if (VIEWS.some(v => v[0] === h)) view(h, true); else if (h.startsWith('day-')) view('forecast'); });
+addEventListener('hashchange', () => { const h = location.hash.slice(1); if (VIEWS.some(v => v[0] === h)) view(h, true); else if (h.startsWith('day-') || h.startsWith('past-')) view('forecast'); });
 document.addEventListener('click', e => { const a = e.target.closest('[data-go]'); if (a) { e.preventDefault(); view(a.dataset.go, true); } const j = e.target.closest('.jump a'); if (j) { e.preventDefault(); const t = $(j.getAttribute('href').slice(1)); scrollTo({ top: t.getBoundingClientRect().top + scrollY - document.querySelector('header').offsetHeight - 12 }); } });
 
 // ---- network. Every request gives up after 12 seconds, and every source fails on its own.
@@ -2565,7 +3322,7 @@ const JOBS = {
   grid: { every: 30, async run() { S.nws = parseGrid(await get(NW + 'gridpoints/BTV/101,62')); if (S.fc) rebuild(); } },
   stake: { every: 60, async run() { S.stake = await get('https://raw.githubusercontent.com/nwsmatthewclay/NWS_SA_Dashboard/main/outputs/vt_snow_depth_status.json?v=' + Math.floor(Date.now() / 36e5)); nowPanel(); } },
   radar: { every: 5, run: () => Radar.refresh() },
-  ...Extras.jobs, ...Tabs2.jobs,
+  ...Extras.jobs, ...Tabs2.jobs, ...(typeof Past !== 'undefined' ? { past: { every: 10, async run() { await Promise.all([JOBS.models.p, JOBS.station.p].map(x => x?.catch(() => {}))); return Past.jobs.past.run(); } } } : {}), // waits for the forecast and station first: IEM times out when everything asks at once
   words: { every: 10, async run() { await JOBS.grid.p?.catch(() => {}); await words(); } },
   long: { every: 60, async run() { S.ej = await get(URL_ENS(1112)); S.pop = ensemblePop(S.ej); odds(); } },
   weeks: { every: 360, async run() { Tabs1.renderLong(null, await get(`https://seasonal-api.open-meteo.com/v1/seasonal?latitude=${LAT}&longitude=${LON}&weekly=temperature_2m_anomaly,snowfall_mean,snowfall_anomaly&timezone=America%2FNew_York`)); } }
@@ -2573,7 +3330,7 @@ const JOBS = {
 const FAIL = { models: ['fcfail', 'The forecast models didn\'t load. Trying again in a minute.', () => !S.E] };
 // recompute from the newest data, staying on the hour the viewer picked
 function rebuild() {
-  S.E = makeEngine(S.fc, S.sf, S.obs, S.nws); $('fcfail').hidden = true; $('dy-home').hidden = false;
+  S.E = makeEngine(S.fc, S.sf, S.obs, S.nws, typeof Past !== 'undefined' ? Past.data : null); $('fcfail').hidden = true; $('dy-home').hidden = false;
   for (const f of [() => Days.render(), () => Tabs1.renderElevation(), () => Tabs2.renderReport(), odds]) try { f(); } catch (e) { console.error('[mansfield] render', e); }
 }
 async function start(k) { const j = JOBS[k]; if (j.busy) return; j.busy = true; j.p = j.run(); try { await j.p; j.ok = Date.now(); j.next = j.ok + (k === 'models' && S.savedAt ? 1 : j.every) * 6e4; j.fail = false; } catch (e) { console.warn('[mansfield]', k, e); j.fail = true; j.next = Date.now() + 6e4; const f = FAIL[k]; if (f && f[2]()) { $(f[0]).innerHTML = f[1]; $(f[0]).hidden = false; if (k === 'models') $('dy-home').hidden = true; } } j.busy = false; status(); if (k === 'season') nowPanel(); }
@@ -2587,6 +3344,8 @@ $('rf').onclick = () => { $('upd').textContent = 'Refreshing'; for (const k of [
 window.APP = { S, get E() { return S.E; }, ZONES, LAT, LON, FT, $, esc, fH, fHM, fW, fWd, fMD, fD, noon, lt, deg, wet, inch, range, compass, ico, wx, words1, pop, popP, alerted, quality, hourAt, hourNow, cached, lvl, SF, view, setZ, get stake() { return stakeNow(); } };
 for (const c of [typeof EXPLAIN_CSS !== 'undefined' ? EXPLAIN_CSS : '', TABS1_CSS]) { const st = document.createElement('style'); st.textContent = c; document.head.appendChild(st); } try { Explain.mount(); } catch (e) { console.error('[mansfield] help', e); }
 Tabs1.mountElevation($('t1e')); Tabs1.mountLong($('t1l')); Tabs2.mountReport($('t2rep')); Extras.mount({ stations: $('x-stations') }); Tabs2.radarWrap($('t2radar')); Days.mount($('dy-home'));
+try { const st = document.createElement('style'); st.textContent = HISTORY_CSS; document.head.appendChild(st); History.mountHome($('dy-home')); } catch (e) { console.error('[mansfield] history', e); }
+if (typeof Past !== 'undefined') Past.onUpdate = () => { if (S.fc) rebuild(); };
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('[mansfield] offline support', e));
 view(location.hash.slice(1));
 tick(); setInterval(tick, 30000); document.addEventListener('visibilitychange', tick); addEventListener('online', () => { for (const k in JOBS) JOBS[k].next = 0; tick(); });
